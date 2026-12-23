@@ -6,7 +6,7 @@ Run on 2026-12-23 with:
 python3 bench/bench.py --nginx $NGINX_PREFIX --crs /path/to/coreruleset
 ```
 
-| Request | no WAF | tripfuse | ModSecurity |
+| Request | no engine | tripfuse | ModSecurity |
 |---|---|---|---|
 | GET | 78,451/s, 0.01 ms | 2,845/s, 0.39 ms | 723/s, 1.52 ms |
 | GET, 6 parameters | 65,358/s, 0.05 ms | 2,143/s, 0.34 ms | 507/s, 2.00 ms |
@@ -24,7 +24,7 @@ nginx 1.30.9, OWASP CRS 4.32.0, tripfuse 0.2.0, ModSecurity 3.0.16 with PCRE2, Y
 ## Reading the numbers
 
 - **They are rough.** Client and server shared two cores, and the same case varied by up to 40% between runs. The order of the engines did not change.
-- **The baseline does nothing but send a file from memory.** With a real application behind nginx, the share of the WAF is much smaller. The latency column shows what a request costs.
+- **The baseline does nothing but send a file from memory.** With a real application behind nginx, the share of the engine is much smaller. The latency column shows what a request costs.
 - **Build ModSecurity with YAJL and libxml2.** Without them it does not look into JSON and XML bodies, appears more than ten times faster on JSON, and fails about 250 CRS tests. Our own first run made that mistake.
 
 ## CRS tests in the same runner

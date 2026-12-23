@@ -1,4 +1,4 @@
-# From controller to WAF
+# From controller to inspection engine
 
 - Date: 2026-12-23
 - Took part: ki3nqt, Claude Opus 5.6, Gemini (model shown as "Neon")
@@ -21,7 +21,7 @@ Gemini also proposed what to leave out: dashboard, own decoy system, machine lea
 
 ## Python or Rust
 
-For a controller behind a SIEM, Python was fast enough; the one real slowdown was an algorithm and was fixed in Python. The agreed point for switching was "raw traffic or running at the edge". The WAF direction is exactly that, see ADR 3.
+For a controller behind a SIEM, Python was fast enough; the one real slowdown was an algorithm and was fixed in Python. The agreed point for switching was "raw traffic or running at the edge". The new direction is exactly that, see ADR 3.
 
 ## What carried over
 

@@ -22,7 +22,7 @@
 | ADR | Status |
 |---|---|
 | [1. Record decisions](adr/0001-record-decisions.md) | Accepted |
-| [2. Become a WAF engine for nginx](adr/0002-waf-engine-for-nginx.md) | Accepted |
+| [2. Become a request inspection engine for nginx](adr/0002-inspection-engine-for-nginx.md) | Accepted |
 | [3. Rust engine, thin C module](adr/0003-rust-engine-c-module.md) | Accepted |
 | [4. Run existing rule sets unchanged](adr/0004-rule-compatibility.md) | Accepted |
 | [5. One prefilter for all rules](adr/0005-prefilter.md) | Accepted |

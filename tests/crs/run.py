@@ -51,7 +51,7 @@ http {{
     server {{
         listen 127.0.0.1:{port};
         location / {{
-            {waf}
+            {directives}
             proxy_pass http://127.0.0.1:{backend};
         }}
     }}
@@ -163,11 +163,11 @@ def main():
     (logs / "error.log").write_text("")
     rules = logs / "rules.conf"
     rules.write_text(SETUP.replace("{crs}", str(a.crs.resolve())))
-    waf = (f"tripfuse detect; tripfuse_rules_file {rules};" if a.engine == "tripfuse"
-           else f"modsecurity on; modsecurity_rules_file {rules};")
+    directives = (f"tripfuse detect; tripfuse_rules_file {rules};" if a.engine == "tripfuse"
+                  else f"modsecurity on; modsecurity_rules_file {rules};")
     conf = logs / "nginx.conf"
     conf.write_text(NGINX.format(module="tripfuse" if a.engine == "tripfuse" else "modsecurity",
-                                 logs=logs, port=PORT, backend=BACKEND, waf=waf))
+                                 logs=logs, port=PORT, backend=BACKEND, directives=directives))
     backend = subprocess.Popen([sys.executable, HERE / "backend.py", str(BACKEND)])
     nginx = subprocess.Popen([a.nginx / "sbin/nginx", "-p", a.nginx, "-c", conf])
     try:

@@ -1,4 +1,4 @@
-//! tripfuse WAF engine. See docs/adr in the repository for the design.
+//! tripfuse request inspection engine. See docs/adr in the repository for the design.
 pub mod agent;
 mod bestfit;
 pub mod body;
