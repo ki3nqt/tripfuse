@@ -750,6 +750,10 @@ impl Tx {
                         Processor::Xml => b"XML",
                     };
                     self.set(Var::ReqbodyProcessor, name);
+                    // The variable changed within a phase, so what the
+                    // prefilter found out about it no longer holds.
+                    self.groups.clear();
+                    self.unions.clear();
                 }
                 Ctl::ForceBody(b) => self.force_body = *b,
                 Ctl::BodyAccess(b) => self.body_access = *b,
@@ -905,6 +909,46 @@ fn stages(raw: &Bytes, ts: &[T]) -> Vec<Bytes> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn fired(rules: &str, uri: &str) -> Vec<u32> {
+        let mut p = Parser::default();
+        p.text(&format!("SecRuleEngine DetectionOnly\n{rules}"), ".".as_ref(), "t").unwrap();
+        let mut t = Tx::new(Rc::new(p.finish().unwrap()), None);
+        t.request_line(b"GET", uri.as_bytes(), b"HTTP/1.1", b"");
+        t.request_header(b"Content-Type", b"application/json");
+        t.run(1);
+        t.run(2);
+        t.hits.iter().map(|h| h.rule).collect()
+    }
+
+    #[test]
+    fn body_processor_set_by_ctl_is_seen_by_later_rules() {
+        let rules = r#"SecRule REQBODY_PROCESSOR "@rx XML" "id:1,phase:1,pass,log"
+SecRule REQUEST_HEADERS:Content-Type "@rx application/json" "id:2,phase:1,pass,nolog,ctl:requestBodyProcessor=JSON"
+SecRule REQBODY_PROCESSOR "@rx JSON" "id:3,phase:1,pass,log""#;
+        assert_eq!(fired(rules, "/"), [3]);
+    }
+
+    /// Same as ModSecurity 3.0.16: `&` counts what is there, exclusions or not.
+    /// Otherwise excluding a header would make "header is missing" rules fire.
+    #[test]
+    fn counting_ignores_exclusions() {
+        assert_eq!(fired(r#"SecRule &ARGS|!ARGS:csrf "@gt 0" "id:1,phase:2,pass,log""#, "/?csrf=1"), [1]);
+        let missing = r#"SecRule &REQUEST_HEADERS:Content-Type|!REQUEST_HEADERS:Content-Type "@eq 0" "id:1,phase:2,pass,log""#;
+        assert_eq!(fired(missing, "/"), []);
+    }
+
+    /// Same as ModSecurity 3.0.16: setvar belongs to its own link of a chain and
+    /// runs once per match, whether or not the later links match.
+    #[test]
+    fn setvar_in_a_chain_runs_when_its_link_matches() {
+        let rules = r#"SecRule ARGS "@rx union" "id:1,phase:2,pass,nolog,chain,setvar:tx.s=+5"
+  SecRule ARGS "@rx nothing" "t:none"
+SecRule TX:s "@eq 10" "id:2,phase:2,pass,log""#;
+        assert_eq!(fired(rules, "/?a=union&b=union"), [2]);
+    }
+
     #[test]
     fn single_words_are_never_injections() {
         let words = "select union insert delete update drop or and not null sleep benchmark waitfor exec sp_password like \

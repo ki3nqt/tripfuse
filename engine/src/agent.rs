@@ -104,7 +104,7 @@ impl Registry {
     fn check(&self, req: &Request, label: &str, raw: &str, p: &Params, sigs: &[(String, String)], now: i64) -> Result<String, &'static str> {
         let created = p.number("created").ok_or("no created time")?;
         let expires = p.number("expires").ok_or("no expiry time")?;
-        if created > now + 60 || expires <= now {
+        if created > now + 60 || expires <= now || expires <= created {
             return Err("signature is not valid at this time");
         }
         if expires.saturating_sub(created) > self.max_lifetime {
@@ -249,7 +249,16 @@ impl Params {
             components.push((name, key));
         }
         let mut out: Vec<(String, String)> = Vec::new();
-        for p in params.split(';').skip(1) {
+        if params.contains('\\') {
+            return None; // escapes are legal but never needed here
+        }
+        // Split at semicolons outside quotes.
+        let mut quoted = false;
+        let parts = params.split(|c| {
+            quoted ^= c == '"';
+            c == ';' && !quoted
+        });
+        for p in parts.skip(1) {
             let (k, v) = p.trim_start_matches(' ').split_once('=')?;
             if out.iter().any(|o| o.0 == k) {
                 return None;
@@ -310,6 +319,11 @@ mod tests {
             base += &format!("\"@signature-params\": {params}");
             (format!("s1={params}"), format!("s1=:{}:", B64.encode(sk.sign(base.as_bytes()).to_bytes())))
         };
+        // A semicolon inside a quoted parameter is part of the value.
+        let odd = Params::parse(r#"("@authority");created=1;nonce="a;tag=\"x";tag="web-bot-auth""#);
+        assert!(odd.is_none(), "escaped quotes are refused");
+        let odd = Params::parse(r#"("@authority");nonce="a;tag=b";tag="web-bot-auth""#).unwrap();
+        assert_eq!((odd.text("nonce"), odd.text("tag")), (Some("a;tag=b"), Some("web-bot-auth")));
         let full = "\"@authority\" \"@method\" \"signature-agent\";key=\"s1\"";
         let agent = "s1=\"https://a.test\"";
         let (i, s) = make(NOW - 5, NOW + 300, full);
@@ -324,7 +338,7 @@ mod tests {
         ] {
             assert!(matches!(run(&reg, host, input, ag, &s, now), Agent::Invalid(_)), "{host} {input} {ag} {now}");
         }
-        for (c, e, comps) in [(NOW, NOW + 90_000, full), (NOW, NOW + 60, "\"@method\" \"signature-agent\";key=\"s1\""), (NOW, NOW + 60, "\"@authority\"")] {
+        for (c, e, comps) in [(NOW, NOW + 90_000, full), (NOW + 50, NOW + 20, full), (NOW, NOW + 60, "\"@method\" \"signature-agent\";key=\"s1\""), (NOW, NOW + 60, "\"@authority\"")] {
             let (i, s) = make(c, e, comps);
             assert!(matches!(run(&reg, "example.com", &i, agent, &s, NOW), Agent::Invalid(_)), "{comps}");
         }

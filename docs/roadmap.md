@@ -4,12 +4,13 @@ Order is a suggestion. Take an item by opening a draft pull request.
 
 ## Before anyone uses this in production
 
-1. Independent review of `nginx/ngx_http_tripfuse_module.c` and `engine/src/body.rs`.
-2. Fuzzing of the body parsers, transformations and rule parser with `cargo fuzz`, running for days.
-3. Run in detection mode on real traffic and measure false positives.
-4. Soak test: hours of mixed load with reloads, watching memory.
-5. Run the CRS suite with the official `go-ftw` as well as our own runner.
-6. Compare `libinjectionrs` with the C library on a large corpus.
+1. Review of `nginx/ngx_http_tripfuse_module.c` by someone with nginx module experience. Gemini has [reviewed the code by reading it](reviews/2026-12-23-waf-gemini.md).
+2. Compare the body parsers with those of PHP, Python, Java and Node on generated input. The first review found two differences that allowed a bypass.
+3. Fuzzing of the body parsers, transformations and rule parser with `cargo fuzz`, running for days.
+4. Run in detection mode on real traffic and measure false positives.
+5. Soak test: hours of mixed load with reloads, watching memory.
+6. Run the CRS suite with the official `go-ftw` as well as our own runner.
+7. Compare `libinjectionrs` with the C library on a large corpus.
 
 ## Next
 

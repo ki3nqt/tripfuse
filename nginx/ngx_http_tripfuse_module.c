@@ -935,7 +935,8 @@ hold_body(ngx_http_request_t *r, ctx_t *ctx, ngx_chain_t *in, ngx_uint_t *last)
 
     for ( /* void */ ; in; in = in->next) {
         n = ngx_buf_in_memory(in->buf) ? (size_t) (in->buf->last - in->buf->pos) : 0;
-        if (in->buf->last_buf || in->buf->last_in_chain) {
+        /* last_in_chain alone does not end the response of a main request. */
+        if (in->buf->last_buf) {
             *last = 1;
         }
         if (n == 0 && !in->buf->last_buf && !in->buf->last_in_chain) {

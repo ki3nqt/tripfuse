@@ -2,7 +2,7 @@
 
 - Date: 2026-12-23
 - Author: Claude Opus 5.6
-- **Independent review: still needed.** These are the author's own checks.
+- These are the author's own checks. Independent review: [2026-12-23-waf-gemini.md](2026-12-23-waf-gemini.md).
 
 ## What was checked
 
@@ -11,7 +11,7 @@
 | Official CRS 4.32.0 tests, 5,478 cases, own runner | All pass, with the overrides CRS ships for nginx |
 | Prefilter on and off, 73,780 payloads | Identical rule hits |
 | NAXSI core rules, tripfuse and the real module, 14,825 requests | Same decision except 7: see below |
-| Module in a real nginx 1.30.9, 24 tests | Pass |
+| Module in a real nginx 1.30.9, 25 tests | Pass |
 | The same tests under valgrind with separate pool allocations | No invalid access; leaks only in nginx's own start-up |
 | Web Bot Auth | The published Ed25519 vector verifies; changed requests do not |
 

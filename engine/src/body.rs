@@ -56,6 +56,10 @@ fn params(s: &[u8]) -> Option<Vec<Pair>> {
         let eq = i + s[i..].iter().position(|b| *b == b'=')?;
         let name = trim(&s[i..eq], true, true).to_ascii_lowercase();
         i = eq + 1;
+        // Not allowed by the grammar, but PHP and others skip it.
+        while s.get(i).is_some_and(|b| *b == b' ' || *b == b'\t') {
+            i += 1;
+        }
         let mut value = Vec::new();
         if s.get(i) == Some(&b'"') {
             i += 1;
@@ -371,10 +375,14 @@ impl Json<'_> {
                         b'u' => {
                             let mut c = self.hex4()?;
                             if (0xd800..0xdc00).contains(&c) && self.s.get(self.i..self.i + 2) == Some(b"\\u") {
+                                let after_first = self.i;
                                 self.i += 2;
                                 let low = self.hex4()?;
                                 if (0xdc00..0xe000).contains(&low) {
                                     c = 0x10000 + ((c - 0xd800) << 10) + (low - 0xdc00);
+                                } else {
+                                    // Not a pair: the second escape stands for itself.
+                                    self.i = after_first;
                                 }
                             }
                             let ch = char::from_u32(c).unwrap_or('\u{fffd}');
@@ -521,6 +529,26 @@ mod tests {
         assert_eq!(got, ["json.a=1", "json.a=<b>", "json.c=", "json.c.array_0=true", "json.c.array_1.d=null"]);
         for bad in [&b"{"[..], b"{\"a\":1}x", b"[1,]", b"{'a':1}", b"[nan]", b"[\"a\nb\"]", &b"[".repeat(5000)] {
             assert!(json(bad, 64, 99).is_err(), "{}", String::from_utf8_lossy(&bad[..bad.len().min(20)]));
+        }
+    }
+
+    #[test]
+    fn json_lone_surrogate_does_not_swallow_the_next_escape() {
+        for (raw, want) in [
+            (r#"{"q":"\ud800\u003cscript\u003e"}"#, "\u{fffd}<script>"),
+            (r#"{"q":"\ud800\ud83d\ude00"}"#, "\u{fffd}\u{1f600}"),
+            (r#"{"q":"\udc00\ud800x"}"#, "\u{fffd}\u{fffd}x"),
+        ] {
+            assert_eq!(String::from_utf8_lossy(&json(raw.as_bytes(), 9, 9).unwrap()[0].1), want, "{raw}");
+        }
+    }
+
+    #[test]
+    fn multipart_spaces_around_parameters() {
+        for d in ["filename= \"a.php\"", "filename =\"a.php\"", "filename=\t\"a.php\" ", "filename= a.php"] {
+            let b = format!("--x\r\nContent-Disposition: form-data; name= \"f\"; {d}\r\n\r\n1\r\n--x--\r\n");
+            let m = multipart(b.as_bytes(), b"multipart/form-data; boundary=x").unwrap();
+            assert_eq!(m.files, [(b"f".to_vec(), b"a.php".to_vec(), 1)], "{d}");
         }
     }
 

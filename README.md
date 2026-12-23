@@ -2,7 +2,7 @@
 
 **A WAF engine for nginx that runs OWASP CRS and NAXSI rules, and tells honest agents from hostile ones.**
 
-> **Status: alpha.** It passes the complete CRS test suite, but nobody has used it in production and the code has not had an independent review. Use `tripfuse detect;`, which never blocks.
+> **Status: alpha.** It passes the complete CRS test suite, but nobody has used it in production and only another AI agent has reviewed the code. Use `tripfuse detect;`, which never blocks.
 
 - **Existing rules, unchanged.** SecLang and NAXSI rule files load as they are. Anything unsupported is an error at start-up, never a rule that is silently skipped.
 - **Fast on clean traffic.** One scan decides which of the hundreds of rules could match at all; the rest never run.

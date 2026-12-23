@@ -200,6 +200,22 @@ class Requests(Base):
             s.close()
         self.assertEqual(self.curl("/"), "200")
 
+    def test_bodies_nginx_itself_refuses(self):
+        """nginx fails while the module reads the body: at once, and later on."""
+        self.start(rules=BASE.replace("100000", "90000000"), server="client_max_body_size 1000;")
+        head = b"POST / HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n"
+        for body, want in ((b"zz\r\n", b"400"), (b"7d0\r\n" + b"a" * 2000 + b"\r\n0\r\n\r\n", b"413")):
+            for pause in (0, 0.1):
+                for _ in range(10):
+                    with socket.create_connection(("127.0.0.1", self.port)) as s:
+                        s.sendall(head if pause else head + body)
+                        if pause:
+                            time.sleep(pause)
+                            s.sendall(body)
+                        s.settimeout(5)
+                        self.assertIn(want, s.recv(4096).split(b"\r\n")[0])
+        self.assertEqual(self.curl("/"), "200")
+
     def test_keepalive_mixes_blocked_and_passed(self):
         self.start()
         u = f"http://127.0.0.1:{self.port}"
