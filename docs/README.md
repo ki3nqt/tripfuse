@@ -5,7 +5,8 @@
 | [`adr/`](adr/) | Decisions: context, choice, consequences | Only the status. A new ADR replaces an old one |
 | [`discussions/`](discussions/) | Ideas and arguments that led to a decision, or were dropped | Add to it while open |
 | [`reviews/`](reviews/) | Findings about code or design, and what became of each | Update the state of a finding |
-| [`roadmap.md`](roadmap.md) | What is next | Yes |
+| [`plans/`](plans/) | Work for the next version: packages, who has them, when they are done. Now: [0.3](plans/0.3.md) | Yes, as work goes on |
+| [`roadmap.md`](roadmap.md) | What comes after the current plan | Yes |
 | [`prior-art.md`](prior-art.md) | Related projects and what we take from them | Yes |
 | [`benchmarks.md`](benchmarks.md) | Measured results, with the command and versions | Replace with newer runs |
 

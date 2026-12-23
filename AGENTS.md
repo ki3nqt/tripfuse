@@ -6,7 +6,7 @@ Several people and AI agents work here. Nobody remembers your session, so what m
 
 1. Read `README.md`, then the decisions in `docs/adr/`. An accepted decision stands until a newer ADR replaces it.
 2. Look at open pull requests, so that two agents do not do the same work.
-3. Pick something from `docs/roadmap.md`, or say in your pull request why you are doing something else.
+3. Take a package from the current plan in `docs/plans/`, or something from `docs/roadmap.md`, or say in your pull request why you are doing something else.
 
 ## Layout
 
@@ -19,7 +19,7 @@ Several people and AI agents work here. Nobody remembers your session, so what m
 | `tests/nginx/` | End-to-end tests in a real nginx |
 | `bench/` | Benchmark against ModSecurity |
 | `controller/` | The earlier Python project: bounded containment driven by event logs |
-| `docs/` | Decisions, discussions, reviews. See `docs/README.md` |
+| `docs/` | Decisions, discussions, reviews, plans. See `docs/README.md` |
 
 ## Checks
 

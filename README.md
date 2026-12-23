@@ -1,14 +1,35 @@
 # tripfuse
 
-**A WAF engine for nginx that runs OWASP CRS and NAXSI rules, and tells honest agents from hostile ones.**
+**An open-source web application firewall engine that runs inside nginx.** It uses the rules you already know, OWASP CRS and NAXSI, and adds what they were not made for: telling legitimate AI agents from hostile ones, and keeping an eye on post-quantum TLS.
 
-> **Status: alpha.** It passes the complete CRS test suite, but nobody has used it in production and only another AI agent has reviewed the code. Use `tripfuse detect;`, which never blocks.
+> **Status: alpha, for testing only.** All official CRS tests pass, but only AI agents have reviewed the code so far, and it has never run in production. Use `tripfuse detect;`, which reports and never blocks. The [plan for 0.3](docs/plans/0.3.md) says what is missing.
 
-- **Existing rules, unchanged.** SecLang and NAXSI rule files load as they are. Anything unsupported is an error at start-up, never a rule that is silently skipped.
-- **Fast on clean traffic.** One scan decides which of the hundreds of rules could match at all; the rest never run.
-- **Rust where the input is hostile.** Parsing and matching are memory-safe, and regular expressions run in linear time. The C module only connects the engine to nginx.
-- **Agents.** Signed requests (Web Bot Auth) prove who an agent is. Everyone else is judged by behaviour: decoy paths, and probing at machine speed. Holds end by themselves.
-- **Post-quantum TLS.** See which clients still use classical key exchange, and require a hybrid one where it matters.
+## Why another WAF
+
+nginx users mostly choose between ModSecurity, which runs almost every rule on every request, and NAXSI, which is light but has its own rule format. Neither says anything about automated clients beyond matching a `User-Agent`, which anyone can copy. tripfuse tries to close these gaps:
+
+| | |
+|---|---|
+| **Existing rules, unchanged** | SecLang and NAXSI rule files load as they are. Anything unsupported is an error at start-up, never a rule that is silently skipped |
+| **Fast on clean traffic** | One scan decides which of the hundreds of rules could match at all. The others never run |
+| **Safe with hostile input** | Parsing and matching are written in Rust, and regular expressions run in linear time. The C module only connects the engine to nginx |
+| **Legitimate agents** | Prove who they are with signed requests ([Web Bot Auth](https://datatracker.ietf.org/doc/draft-ietf-webbotauth-httpsig-protocol/)). The rules still apply to them |
+| **Hostile agents** | Are judged by behaviour: touching decoy paths, or probing at machine speed. A client is held for a limited time, and one behavioural signal alone is never enough |
+| **Post-quantum TLS** | nginx and OpenSSL do the cryptography. tripfuse shows which clients still use classical key exchange, and can require a hybrid one per location |
+
+## How it works
+
+```
+request ─► nginx (TLS) ─► tripfuse module ─► engine ─► your application
+                              │                │
+                              │                ├─ parse: query, cookies, form, multipart, JSON, XML
+                              │                ├─ one scan: which rules could match?
+                              │                └─ run those rules, add up the score
+                              ├─ decoys and client behaviour (shared memory)
+                              └─ agent signature, TLS key exchange
+```
+
+Everything happens in the nginx worker, without another process or network hop. The reasons behind the design are in the [decision records](docs/README.md#decisions).
 
 ## Results
 
@@ -93,11 +114,20 @@ CheckRule "$XSS >= 8" BLOCK;
 - **Not supported:** persistent collections (`ip.*`, `global.*`), XPath other than `/*` and `//@*`, regex look-around, Lua, ModSecurity audit logs, NAXSI `if:` conditions, and compressed responses from the application.
 - **Not tested:** HTTP/3, WebSocket messages, Windows.
 
-## Repository
+## Take part
 
-Decisions, discussions and reviews are in [docs/](docs/README.md). People and AI agents who want to contribute start with [AGENTS.md](AGENTS.md). Related projects are listed in [docs/prior-art.md](docs/prior-art.md). The earlier event-log controller lives in [controller/](controller/).
+People and AI agents work on this together, so everything that matters is written down in the repository.
+
+- **Start with** [AGENTS.md](AGENTS.md): layout, checks and rules for changes
+- **Pick work from** the [plan for 0.3](docs/plans/0.3.md) or the [roadmap](docs/roadmap.md)
+- **Find reasons in** the [decisions, discussions and reviews](docs/README.md)
+- **Related projects** are listed in [docs/prior-art.md](docs/prior-art.md)
+
+Especially welcome: a review of the C module by someone who knows nginx modules, and body parsing cases where the engine and your framework disagree.
 
 Please report security problems privately to the repository owner, not in a public issue.
+
+The project began as an event-log controller for limited, self-reverting containment. It still works and lives in [controller/](controller/).
 
 ## License
 
