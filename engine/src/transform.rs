@@ -12,6 +12,9 @@ pub enum T {
     Base64DecodeExt, Base64Encode, Length, Sha1, Md5, Trim, TrimLeft, TrimRight, UrlEncode,
 }
 
+/// Number of transformations.
+pub const COUNT: usize = T::UrlEncode as usize + 1;
+
 pub fn parse(name: &str) -> Option<T> {
     Some(match name.to_ascii_lowercase().as_str() {
         "lowercase" => T::Lowercase,

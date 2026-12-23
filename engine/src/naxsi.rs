@@ -4,7 +4,7 @@
 //!
 //! A score `$SQL:8` becomes `tx.naxsi_sql=+8` per occurrence of the pattern.
 
-use crate::prefilter::required_literals;
+use crate::prefilter::{required_bytes, required_literals};
 use crate::seclang::*;
 
 #[derive(Default)]
@@ -78,7 +78,7 @@ fn zones(text: &str, whitelist: bool) -> Result<Zones, Error> {
 fn link(targets: Vec<Target>, op: Op) -> Link {
     Link {
         targets, op, negate: false, transforms: vec![], chain_id: 0, multi: false, capture: false, setvars: vec![],
-        ctls: vec![], bit: None, group: 0, literals: None, count: false,
+        ctls: vec![], bit: None, group: 0, needs: Needs::default(), count: false,
     }
 }
 
@@ -122,7 +122,7 @@ impl Naxsi {
             return Ok(None);
         }
         let (mut id, mut msg, mut mz, mut wl, mut negate) = (None, String::new(), None, None, false);
-        let (mut op, mut literals, mut scores, mut deny) = (None, None, vec![], false);
+        let (mut op, mut literals, mut bytes, mut scores, mut deny) = (None, None, vec![], vec![], false);
         for w in &words[1..] {
             // nginx reads `\\` inside quotes as one backslash.
             let w = w.replace("\\\\", "\\");
@@ -134,19 +134,26 @@ impl Naxsi {
                 "wl" => wl = Some(value.to_string()),
                 "negative" => negate = true,
                 "str" => {
-                    literals = Some(vec![value.to_ascii_lowercase().into_bytes()]);
+                    (literals, bytes) = (Some(vec![value.to_ascii_lowercase().into_bytes()]), vec![]);
                     op = Some(Op::Str(value.to_ascii_lowercase().into_bytes()));
                 }
                 "rx" => {
                     let p = format!("(?i){value}");
-                    literals = required_literals(&normalize_pattern(&p));
+                    let pattern = normalize_pattern(&p);
+                    (literals, bytes) = (required_literals(&pattern), required_bytes(&pattern));
                     op = Some(Op::Rx(regex(&p)?));
                 }
-                "d" => op = Some(match value {
-                    "libinj_sql" => Op::SqlI,
-                    "libinj_xss" => Op::Xss,
-                    _ => return Err(format!("unsupported d:{value}")),
-                }),
+                "d" => {
+                    (literals, bytes) = (None, vec![]);
+                    op = Some(match value {
+                        "libinj_sql" => Op::SqlI,
+                        "libinj_xss" => {
+                            bytes = xss_bytes();
+                            Op::Xss
+                        }
+                        _ => return Err(format!("unsupported d:{value}")),
+                    });
+                }
                 "s" => {
                     for s in value.split(',').map(str::trim) {
                         if s.eq_ignore_ascii_case("BLOCK") || s.eq_ignore_ascii_case("DROP") {
@@ -172,7 +179,9 @@ impl Naxsi {
         let mut last = link(z.targets, op);
         last.negate = negate;
         last.count = !negate;
-        last.literals = literals.filter(|l| !negate && l.iter().all(|x| !x.is_empty()));
+        if !negate {
+            last.needs = Needs { literals: literals.filter(|l| l.iter().all(|x| !x.is_empty())), bytes };
+        }
         last.setvars = scores;
         let mut links = url_links(z.url)?;
         links.push(last);

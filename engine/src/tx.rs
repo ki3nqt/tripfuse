@@ -61,6 +61,8 @@ pub struct Tx {
     index: HashMap<Bytes, u32>,
     /// [text * chains + chain] -> transformed text + 1, or 0 if not computed.
     done: Vec<u32>,
+    /// Same per single transformation: many chains start with the same steps.
+    steps: Vec<[u32; transform::COUNT]>,
     /// Same, for multiMatch chains: every intermediate text.
     stages: HashMap<(u32, u32), Rc<[u32]>>,
     /// Rules that could match something in a whole collection, per chain.
@@ -143,7 +145,7 @@ impl Tx {
         let c = &rules.cfg;
         Tx {
             vars: vec![Vec::new(); VAR_COUNT], vals: Vec::with_capacity(64), texts: Vec::with_capacity(64),
-            index: HashMap::with_capacity(64), done: vec![], stages: HashMap::new(), unions: HashMap::new(), groups: HashMap::new(), tx: HashMap::with_capacity(64), matched: vec![], mode: mode.unwrap_or(c.mode),
+            index: HashMap::with_capacity(64), done: vec![], steps: vec![], stages: HashMap::new(), unions: HashMap::new(), groups: HashMap::new(), tx: HashMap::with_capacity(64), matched: vec![], mode: mode.unwrap_or(c.mode),
             hits: vec![], verdict: None, would: None, allow_all: false, allow_request: false,
             removed: Default::default(), excluded: vec![], processor: None, force_body: false,
             body_access: c.body_access, resp_access: c.resp_access, remote: None, content_type: vec![], content_types: 0, body_failed: false,
@@ -165,6 +167,7 @@ impl Tx {
         self.index.insert(bytes.clone(), i);
         self.texts.push(Text { bytes, bits: None });
         self.done.resize(self.texts.len() * self.rules.chains.len(), 0);
+        self.steps.push([0; transform::COUNT]);
         i
     }
     /// Replace a single-valued variable.
@@ -416,14 +419,23 @@ impl Tx {
             return self.done[slot] - 1;
         }
         let rules = self.rules.clone();
-        let mut new: Option<Vec<u8>> = None;
-        for t in &rules.chains[chain].steps {
-            if let Some(v) = transform::apply(*t, new.as_deref().unwrap_or(&self.texts[text as usize].bytes)) {
-                new = Some(v);
-            }
-        }
-        let out = new.map_or(text, |v| self.intern(&v));
+        let out = rules.chains[chain].steps.iter().fold(text, |text, t| self.step(text, *t));
         self.done[slot] = out + 1;
+        out
+    }
+
+    /// The text after one transformation.
+    fn step(&mut self, text: u32, t: T) -> u32 {
+        let known = self.steps[text as usize][t as usize];
+        if known != 0 {
+            return known - 1;
+        }
+        let old = &self.texts[text as usize].bytes;
+        let out = match transform::apply(t, old) {
+            Some(new) if new[..] != old[..] => self.intern(&new),
+            _ => text,
+        };
+        self.steps[text as usize][t as usize] = out + 1;
         out
     }
 
@@ -436,12 +448,10 @@ impl Tx {
         let rules = self.rules.clone();
         let (mut cur, mut out) = (text, vec![text]);
         for t in &rules.chains[chain].steps {
-            if let Some(v) = transform::apply(*t, &self.texts[cur as usize].bytes) {
-                let next = self.intern(&v);
-                if next != cur {
-                    out.push(next);
-                    cur = next;
-                }
+            let next = self.step(cur, *t);
+            if next != cur {
+                out.push(next);
+                cur = next;
             }
         }
         let out: Rc<[u32]> = out.into();
@@ -457,10 +467,17 @@ impl Tx {
         let bits: Rc<[u64]> = match &rules.prefilter {
             None => Rc::from([]),
             Some(p) => {
-                let mut bits = vec![0u64; p.words];
-                for m in p.ac.find_overlapping_iter(&self.texts[text as usize].bytes[..]) {
+                let bytes = &self.texts[text as usize].bytes[..];
+                let mut bits = p.start.clone();
+                for m in p.ac.find_overlapping_iter(bytes) {
                     for b in &p.bits[m.pattern().as_usize()] {
                         bits[*b as usize / 64] |= 1 << (b % 64);
+                    }
+                }
+                let seen = bytes.iter().fold(0, |m, b| m | p.sets_of[*b as usize]);
+                for (bit, need) in &p.needs {
+                    if seen & need != *need {
+                        bits[*bit as usize / 64] &= !(1 << (bit % 64));
                     }
                 }
                 bits.into()
@@ -495,7 +512,7 @@ impl Tx {
         }
         let rules = self.rules.clone();
         let g = &rules.groups[group];
-        let words = rules.prefilter.as_ref().map_or(0, |p| p.words);
+        let words = rules.prefilter.as_ref().map_or(0, |p| p.start.len());
         let mut union = vec![0u64; words];
         for t in g.targets.iter().filter(|t| !t.exclude) {
             if matches!(t.sel, Sel::All) {
@@ -589,6 +606,8 @@ impl Tx {
         match op {
             Op::Rx(r) => match caps {
                 None => r.is_match(v),
+                // Finding the groups costs several times as much, and most values do not match.
+                Some(_) if !r.is_match(v) => false,
                 Some(out) => match r.captures(v) {
                     None => false,
                     Some(c) => {

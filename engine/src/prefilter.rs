@@ -1,8 +1,10 @@
 //! Finds literals that any match of a regex must contain, so that one
-//! Aho-Corasick pass can rule out most regexes for a value.
+//! Aho-Corasick pass can rule out most regexes for a value. For regexes without
+//! such literals, and to rule out more, it also finds sets of bytes of which any
+//! match must contain at least one each.
 //!
-//! The analysis must never claim a literal that a match could lack: that would
-//! be a silent bypass. When in doubt it returns None and the regex always runs.
+//! The analysis must never claim something that a match could lack: that would
+//! be a silent bypass. When in doubt it claims nothing and the regex always runs.
 
 use regex_syntax::hir::{Class, Hir, HirKind};
 
@@ -136,9 +138,102 @@ pub fn required_literals(pattern: &str) -> Option<Vec<Vec<u8>>> {
     Some(keep)
 }
 
+/// 256 bits, one per byte value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ByteSet(pub [u64; 4]);
+
+impl ByteSet {
+    pub fn new(has: impl Fn(u8) -> bool) -> ByteSet {
+        let mut s = [0; 4];
+        (0..=255u8).filter(|b| has(*b)).for_each(|b| s[b as usize / 64] |= 1 << (b % 64));
+        ByteSet(s)
+    }
+    pub fn has(&self, b: u8) -> bool {
+        self.0[b as usize / 64] >> (b % 64) & 1 == 1
+    }
+    fn or(&self, o: &ByteSet) -> ByteSet {
+        ByteSet(std::array::from_fn(|i| self.0[i] | o.0[i]))
+    }
+    /// Roughly how often harmless values have one of these, in thousandths.
+    fn common(&self) -> u32 {
+        (0..=255u8).filter(|b| self.has(*b)).map(|b| match b.to_ascii_lowercase() {
+            b'e' | b't' | b'a' | b'o' | b'i' | b'n' | b's' | b'r' => 70,
+            b'j' | b'q' | b'x' | b'z' => 4,
+            b'a'..=b'z' | b'0'..=b'9' | b' ' => 25,
+            b'-' | b'_' | b'.' | b'/' | b',' => 15,
+            b'=' | b':' | b'&' | b'%' | b'?' => 6,
+            _ => 1,
+        }).sum()
+    }
+}
+
+/// More sets per rule cost more than they rule out.
+const MAX_SETS: usize = 8;
+
+fn rarest(mut sets: Vec<ByteSet>) -> Vec<ByteSet> {
+    sets.sort_by_key(|s| (s.common(), s.0));
+    sets.dedup();
+    sets.truncate(MAX_SETS);
+    sets
+}
+
+fn byte_sets(hir: &Hir) -> Vec<ByteSet> {
+    match hir.kind() {
+        HirKind::Empty | HirKind::Look(_) => vec![],
+        HirKind::Literal(l) => rarest(l.0.iter().map(|b| ByteSet::new(|x| x == *b)).collect()),
+        HirKind::Class(Class::Bytes(c)) => vec![ByteSet::new(|b| c.iter().any(|r| (r.start()..=r.end()).contains(&b)))],
+        // Beyond ASCII a character is several bytes.
+        HirKind::Class(Class::Unicode(c)) if c.iter().all(|r| r.end().is_ascii()) =>
+            vec![ByteSet::new(|b| c.iter().any(|r| (r.start()..=r.end()).contains(&(b as char))))],
+        HirKind::Class(_) => vec![],
+        HirKind::Repetition(r) if r.min == 0 => vec![],
+        HirKind::Repetition(r) => byte_sets(&r.sub),
+        HirKind::Capture(c) => byte_sets(&c.sub),
+        HirKind::Concat(parts) => rarest(parts.iter().flat_map(byte_sets).collect()),
+        HirKind::Alternation(branches) => {
+            let all: Vec<_> = branches.iter().map(byte_sets).collect();
+            if all.iter().any(Vec::is_empty) {
+                return vec![];
+            }
+            // One set from each branch, joined: whichever branch matched, its
+            // byte is in there. True for any choice, so the rarest go together.
+            let most = all.iter().map(Vec::len).max().unwrap_or(0);
+            rarest((0..most).map(|n| all.iter().map(|sets| sets[n.min(sets.len() - 1)])
+                .fold(ByteSet([0; 4]), |a, b| a.or(&b))).collect())
+        }
+    }
+}
+
+/// Every match of the pattern contains at least one byte of each of these sets.
+/// Sets that nearly every value satisfies are left out.
+pub fn required_bytes(pattern: &str) -> Vec<ByteSet> {
+    let hir = regex_syntax::ParserBuilder::new()
+        .unicode(false).utf8(false).dot_matches_new_line(true).multi_line(true)
+        .build().parse(pattern);
+    let mut sets = hir.map_or(vec![], |h| byte_sets(&h));
+    sets.retain(|s| s.common() < 400);
+    sets
+}
+
 #[cfg(test)]
 mod tests {
-    use super::required_literals;
+    use super::{required_bytes, required_literals};
+
+    #[test]
+    fn finds_bytes_that_must_be_there() {
+        let sets = |p: &str| -> Vec<String> {
+            let mut v: Vec<String> = required_bytes(p).iter().map(|s| (0..=255u8).filter(|b| s.has(*b)).map(|b| b as char).collect()).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(sets(r"(?i)j\s*(?:a|&x)"), ["&Aa", "AXax", "Jj"]);
+        assert_eq!(sets(r"[;|]\s*x?[0-9a-z]+"), [";|"]);
+        assert_eq!(sets(r"<|x*"), [""; 0]);
+        assert_eq!(sets(r"(?:<a)?"), [""; 0]);
+        assert_eq!(sets(r"(?:<a){2,}"), ["<", "a"]);
+        assert_eq!(sets(r"\xbc|\xbe"), ["\u{bc}\u{be}"]);
+        assert_eq!(sets(r"^$"), [""; 0]);
+    }
 
     fn req(p: &str) -> Option<Vec<String>> {
         required_literals(p).map(|v| v.into_iter().map(|l| String::from_utf8(l).unwrap()).collect())

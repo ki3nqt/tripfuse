@@ -3,7 +3,7 @@
 //! Anything the engine does not implement is a load error. A rule that is
 //! silently ignored is a hole nobody knows about.
 
-use crate::prefilter::required_literals;
+use crate::prefilter::{required_bytes, required_literals, ByteSet};
 use crate::transform::{self, T};
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, AhoCorasickKind, MatchKind};
 use regex::bytes::{Regex, RegexBuilder};
@@ -165,6 +165,15 @@ pub enum Disruptive {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AllowScope { All, Phase, Request }
 
+/// What a value must contain for an operator to match. Nothing: always run it.
+#[derive(Debug, Default)]
+pub(crate) struct Needs {
+    /// At least one of these.
+    pub literals: Option<Vec<Vec<u8>>>,
+    /// At least one byte of each of these.
+    pub bytes: Vec<ByteSet>,
+}
+
 #[derive(Debug)]
 pub struct Link {
     pub targets: Vec<Target>,
@@ -179,7 +188,7 @@ pub struct Link {
     /// Bit in the prefilter, if one applies.
     pub bit: Option<usize>,
     pub group: usize,
-    pub(crate) literals: Option<Vec<Vec<u8>>>,
+    pub(crate) needs: Needs,
     /// setvar additions apply once per occurrence, not once per value (NAXSI).
     pub(crate) count: bool,
 }
@@ -214,7 +223,12 @@ pub struct Prefilter {
     pub ac: AhoCorasick,
     /// Pattern -> rule bits it makes possible.
     pub bits: Vec<Vec<u32>>,
-    pub words: usize,
+    /// Bits of rules that need bytes but no literal.
+    pub start: Vec<u64>,
+    /// Byte -> which of the byte sets it is in.
+    pub sets_of: Box<[u128; 256]>,
+    /// Rule bit and the byte sets a value must have a byte of.
+    pub needs: Vec<(u32, u128)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -520,9 +534,8 @@ fn build_ac(patterns: &[Vec<u8>]) -> Result<AhoCorasick, Error> {
         .kind(Some(AhoCorasickKind::ContiguousNFA)).build(patterns).map_err(|e| e.to_string())
 }
 
-/// Returns negation, operator, and literals every match must contain.
-#[allow(clippy::type_complexity)]
-fn parse_op(s: &str, dir: &Path) -> Result<(bool, Op, Option<Vec<Vec<u8>>>), Error> {
+/// Returns negation, operator, and what every match must contain.
+fn parse_op(s: &str, dir: &Path) -> Result<(bool, Op, Needs), Error> {
     let (negate, s) = match s.strip_prefix('!') {
         Some(r) => (true, r.trim_start()),
         None => (false, s),
@@ -533,10 +546,11 @@ fn parse_op(s: &str, dir: &Path) -> Result<(bool, Op, Option<Vec<Vec<u8>>>), Err
     };
     let trimmed = arg.trim();
     let num = |c| Ok::<_, Error>(Op::Num(c, compile_macro(trimmed)?));
-    let mut literals = None;
+    let (mut literals, mut bytes) = (None, vec![]);
     let op = match name.to_ascii_lowercase().as_str() {
         "rx" => {
-            literals = required_literals(&normalize_pattern(arg));
+            let pattern = normalize_pattern(arg);
+            (literals, bytes) = (required_literals(&pattern), required_bytes(&pattern));
             Op::Rx(regex(arg)?)
         }
         "pm" => {
@@ -574,10 +588,17 @@ fn parse_op(s: &str, dir: &Path) -> Result<(bool, Op, Option<Vec<Vec<u8>>>), Err
                 let (Ok(a), Ok(b)) = (a, b) else { return Err(format!("bad byte range {part}")) };
                 (a..=b).for_each(|i| table[i as usize] = true);
             }
+            bytes = vec![ByteSet::new(|b| !table[b as usize])];
             Op::ByteRange(table)
         }
-        "validateurlencoding" => Op::UrlEncoding,
-        "validateutf8encoding" => Op::Utf8,
+        "validateurlencoding" => {
+            bytes = vec![ByteSet::new(|b| b == b'%')];
+            Op::UrlEncoding
+        }
+        "validateutf8encoding" => {
+            bytes = vec![ByteSet::new(|b| !b.is_ascii())];
+            Op::Utf8
+        }
         "ipmatch" => Op::IpMatch(trimmed.split(',').map(|n| parse_net(n.trim())).collect::<Result<_, _>>()?),
         "ipmatchfromfile" | "ipmatchf" => {
             let text = std::fs::read_to_string(dir.join(trimmed)).map_err(|e| format!("{trimmed}: {e}"))?;
@@ -585,14 +606,23 @@ fn parse_op(s: &str, dir: &Path) -> Result<(bool, Op, Option<Vec<Vec<u8>>>), Err
                 .map(parse_net).collect::<Result<_, _>>()?)
         }
         "detectsqli" => Op::SqlI,
-        "detectxss" => Op::Xss,
+        "detectxss" => {
+            bytes = xss_bytes();
+            Op::Xss
+        }
         "unconditionalmatch" => Op::Always,
         "nomatch" => Op::Never,
         other => return Err(format!("unsupported operator @{other}")),
     };
     // One-byte phrases or an empty phrase would make the prefilter useless or wrong.
-    let literals = literals.filter(|l| !negate && !l.is_empty() && l.iter().all(|x| !x.is_empty()));
-    Ok((negate, op, literals))
+    let literals = literals.filter(|l| !l.is_empty() && l.iter().all(|x| !x.is_empty()));
+    Ok((negate, op, if negate { Needs::default() } else { Needs { literals, bytes } }))
+}
+
+/// libinjection reports a tag, comment or doctype, all behind `<`, or the value
+/// of an attribute, behind `=`.
+pub(crate) fn xss_bytes() -> Vec<ByteSet> {
+    vec![ByteSet::new(|b| b == b'<' || b == b'=')]
 }
 
 fn parse_net(s: &str) -> Result<(IpAddr, u8), Error> {
@@ -754,10 +784,10 @@ impl Parser {
             }
             "secrule" => {
                 let targets = parse_targets(arg(1)?)?;
-                let (negate, op, literals) = parse_op(arg(2)?, dir)?;
-                self.rule(targets, negate, op, literals, w.get(3).map_or("", String::as_str))?;
+                let (negate, op, needs) = parse_op(arg(2)?, dir)?;
+                self.rule(targets, negate, op, needs, w.get(3).map_or("", String::as_str))?;
             }
-            "secaction" => self.rule(Vec::new(), false, Op::Always, None, arg(1)?)?,
+            "secaction" => self.rule(Vec::new(), false, Op::Always, Needs::default(), arg(1)?)?,
             "secmarker" => self.items.iter_mut().for_each(|p| p.push(Item::Marker(w[1..].join(" ")))),
             "secdefaultaction" => {
                 let mut phase = 2;
@@ -844,7 +874,7 @@ impl Parser {
         }
     }
 
-    fn rule(&mut self, targets: Vec<Target>, negate: bool, op: Op, literals: Option<Vec<Vec<u8>>>, actions: &str) -> Result<(), Error> {
+    fn rule(&mut self, targets: Vec<Target>, negate: bool, op: Op, needs: Needs, actions: &str) -> Result<(), Error> {
         let acts = split_actions(actions)?;
         let phase = match &self.pending {
             Some(r) => r.phase,
@@ -854,7 +884,7 @@ impl Parser {
             .unwrap_or(Defaults { disruptive: Disruptive::None, status: 403, log: true, transforms: vec![] });
         let mut link = Link {
             targets, op, negate, transforms: d.transforms.clone(), chain_id: 0, multi: false, capture: false,
-            setvars: vec![], ctls: vec![], bit: None, group: 0, literals, count: false,
+            setvars: vec![], ctls: vec![], bit: None, group: 0, needs, count: false,
         };
         let first = self.pending.is_none();
         let mut rule = self.pending.take().unwrap_or(Rule {
@@ -942,6 +972,8 @@ impl Parser {
         let mut groups: Vec<Group> = vec![];
         let mut group_index: HashMap<String, usize> = HashMap::new();
         let mut literals: HashMap<Vec<u8>, Vec<u32>> = HashMap::new();
+        let mut byte_sets: Vec<ByteSet> = vec![];
+        let (mut without_literal, mut needs): (Vec<usize>, Vec<(u32, u128)>) = (vec![], vec![]);
         let mut next_bit = 0;
         let mut count = 0;
         for (phase, items) in self.items.iter_mut().enumerate() {
@@ -959,15 +991,33 @@ impl Parser {
                         chains.push(c.clone());
                         chains.len() - 1
                     });
-                    let lits = link.literals.take();
+                    let Needs { literals: lits, bytes } = std::mem::take(&mut link.needs);
                     if !self.use_prefilter || link.targets.iter().any(|t| t.count || (t.var.dynamic() && !t.exclude)) {
                         continue;
                     }
-                    let Some(lits) = lits else { continue };
+                    let mut mask = 0u128;
+                    // Checked for every value, so only where literals do not help.
+                    for set in bytes.into_iter().filter(|_| lits.is_none()) {
+                        // One past the end if new; dropping a set beyond 128 is safe.
+                        let n = byte_sets.iter().position(|s| *s == set).unwrap_or(byte_sets.len());
+                        if n == byte_sets.len() && n < 128 {
+                            byte_sets.push(set);
+                        }
+                        mask |= if n < 128 { 1 << n } else { 0 };
+                    }
+                    if lits.is_none() && mask == 0 {
+                        continue;
+                    }
                     let bit = next_bit;
                     next_bit += 1;
-                    for l in lits {
+                    if lits.is_none() {
+                        without_literal.push(bit);
+                    }
+                    for l in lits.into_iter().flatten() {
                         literals.entry(l).or_default().push(bit as u32);
+                    }
+                    if mask != 0 {
+                        needs.push((bit as u32, mask));
                     }
                     link.bit = Some(bit);
                     let key = format!("{phase}/{}/{:?}", link.chain_id, link.targets);
@@ -978,11 +1028,15 @@ impl Parser {
                 }
             }
         }
-        let prefilter = if literals.is_empty() {
+        let prefilter = if next_bit == 0 {
             None
         } else {
             let (pats, bits): (Vec<_>, Vec<_>) = literals.into_iter().unzip();
-            Some(Prefilter { ac: build_ac(&pats)?, bits, words: next_bit.div_ceil(64) })
+            let mut start = vec![0u64; next_bit.div_ceil(64)];
+            without_literal.iter().for_each(|b| start[b / 64] |= 1 << (b % 64));
+            let sets_of = Box::new(std::array::from_fn(|b| byte_sets.iter().enumerate()
+                .filter(|(_, s)| s.has(b as u8)).fold(0, |m, (n, _)| m | 1 << n)));
+            Some(Prefilter { ac: build_ac(&pats)?, bits, start, sets_of, needs })
         };
         let known: Vec<(u32, Vec<String>)> = self.items.iter().flatten()
             .filter_map(|i| if let Item::Rule(r) = i { Some((r.id, r.tags.clone())) } else { None }).collect();
