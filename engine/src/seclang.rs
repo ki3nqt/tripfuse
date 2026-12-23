@@ -355,14 +355,17 @@ fn split_actions(s: &str) -> Result<Vec<(String, Option<String>)>, Error> {
     };
     while i < b.len() {
         match b[i] {
-            b'\\' if quoted && b.get(i + 1) == Some(&b'\'') => {
-                cur.push((b'\'', false));
-                i += 1;
-            }
-            // An escaped backslash, and then the quote really ends.
-            b'\\' if quoted && b[i + 1..].starts_with(b"\\'") => {
-                cur.push((b'\\', false));
-                i += 1;
+            // Backslashes mean something only in front of a quote: each pair is
+            // one backslash, and one left over makes the quote ordinary text.
+            b'\\' if quoted => {
+                let run = b[i..].iter().take_while(|c| **c == b'\\').count();
+                let before_quote = b.get(i + run) == Some(&b'\'');
+                cur.extend(std::iter::repeat_n((b'\\', false), if before_quote { run / 2 } else { run }));
+                i += run - 1;
+                if before_quote && run % 2 == 1 {
+                    cur.push((b'\'', false));
+                    i += 1;
+                }
             }
             b'\'' => quoted = !quoted,
             b',' if !quoted => flush(&mut cur, &mut out)?,
@@ -461,12 +464,17 @@ fn parse_target(s: &str) -> Result<Target, Error> {
 fn parse_targets(s: &str) -> Result<Vec<Target>, Error> {
     // A regex selector may itself contain | or ,
     let (mut out, mut cur, mut in_re, mut prev, mut escaped) = (Vec::new(), String::new(), false, ' ', false);
+    let mut closed = false;
     for c in s.chars() {
+        if std::mem::replace(&mut closed, false) && !matches!(c, '\'' | '|' | ',' | ' ') {
+            return Err(format!("text after the /regex/ in {s}"));
+        }
         let literal = std::mem::replace(&mut escaped, false);
         escaped = c == '\\' && in_re && !literal;
         match c {
             '/' if in_re && !literal => {
                 in_re = false;
+                closed = true;
                 cur.push(c);
             }
             '/' if !in_re && (prev == ':' || prev == '\'') && !cur.to_ascii_uppercase().contains("XML") => {
@@ -479,6 +487,9 @@ fn parse_targets(s: &str) -> Result<Vec<Target>, Error> {
             _ => cur.push(c),
         }
         prev = c;
+    }
+    if in_re {
+        return Err(format!("selector {cur} is not a complete /regex/"));
     }
     out.push(parse_target(&cur)?);
     Ok(out)
@@ -1023,13 +1034,24 @@ mod tests {
     use std::rc::Rc;
 
     fn load(rules: &str) -> Result<RuleSet, Error> {
-        let mut p = Parser::default();
+        load_with(true, rules)
+    }
+    fn load_with(prefilter: bool, rules: &str) -> Result<RuleSet, Error> {
+        let mut p = Parser::new(prefilter);
         p.text(&format!("SecRuleEngine On\nSecRequestBodyAccess On\n{rules}"), ".".as_ref(), "t")?;
         p.finish()
     }
-    /// Which rule stops the request; 0 for none.
+    /// Which rule stops the request, with and without prefilter; 0 for none.
     fn stopped_by(rules: &str, uri: &str, content_type: &str, body: &str) -> u32 {
-        let mut t = Tx::new(Rc::new(load(rules).unwrap()), None);
+        let [with, without] = [true, false].map(|prefilter| {
+            stopped_in(load_with(prefilter, rules).unwrap(), uri, content_type, body)
+        });
+        assert_eq!(with, without, "the prefilter changes the result of {rules}");
+        with
+    }
+
+    fn stopped_in(rules: RuleSet, uri: &str, content_type: &str, body: &str) -> u32 {
+        let mut t = Tx::new(Rc::new(rules), None);
         t.connection(b"192.0.2.1", 1024, 8443, b"x");
         t.request_line(b"POST", uri.as_bytes(), b"HTTP/1.1", b"");
         t.request_header(b"Host", b"Shop.Example.:8443");
@@ -1047,6 +1069,8 @@ mod tests {
     fn what_cannot_work_as_written_is_a_load_error() {
         for bad in [
             "SecRequestBodyLimitAction Rejcet",
+            r#"SecRule ARGS:/a\/|ARGS:/b/ "@streq 1" "id:1,phase:2,deny""#,
+            r#"SecRule ARGS:/a/junk/ "@streq 1" "id:1,phase:2,deny""#,
             "SecResponseBodyLimitAction Partial",
             "SecArgumentSeparator ab",
             "SecCookieFormat 1",
@@ -1121,6 +1145,9 @@ mod tests {
         let v: Vec<_> = a.iter().map(|(k, v)| format!("{k}={}", v.as_deref().unwrap_or("-"))).collect();
         assert_eq!(v, ["id=1", "msg= a, b ", "setvar=tx.s= ", r"logdata=c\", "t=none", "tag=it's"]);
         assert!(split_actions("msg:'open").is_err());
+        for (text, want) in [(r"msg:'a\\\''", r"a\'"), (r"msg:'a\\\\'", r"a\\"), (r"msg:'a\\b'", r"a\\b")] {
+            assert_eq!(split_actions(text).unwrap()[0].1.as_deref(), Some(want), "{text}");
+        }
     }
 
     #[test]

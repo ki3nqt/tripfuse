@@ -2,7 +2,7 @@
 //! malformed input, because a body the engine and the application read
 //! differently is a way around the rules.
 
-use crate::transform::{find, trim, url_decode};
+use crate::transform::{find, trim, trim_blank, url_decode};
 
 pub type Pair = (Vec<u8>, Vec<u8>);
 
@@ -30,6 +30,8 @@ struct Params {
     list: Vec<Pair>,
     /// Some parsers read this list differently.
     doubtful: bool,
+    /// The same, without the last parameter.
+    doubtful_before_last: bool,
     /// An unquoted value has characters that belong in quotes.
     loose: bool,
 }
@@ -46,7 +48,7 @@ fn has_encoded_word(v: &[u8]) -> bool {
 }
 
 fn params(s: &[u8]) -> Option<Params> {
-    let mut out = Params { list: vec![], doubtful: false, loose: false };
+    let mut out = Params { list: vec![], doubtful: false, doubtful_before_last: false, loose: false };
     let blank = |i: &mut usize| while matches!(s.get(*i), Some(b' ' | b'\t')) { *i += 1 };
     let mut i = s.iter().position(|b| *b == b';').unwrap_or(s.len());
     while i < s.len() {
@@ -68,6 +70,7 @@ fn params(s: &[u8]) -> Option<Params> {
         // Not allowed by the grammar, but PHP and others skip it.
         blank(&mut i);
         let extended = name.ends_with(b"*");
+        out.doubtful_before_last = out.doubtful;
         let value = if s.get(i) == Some(&b'"') {
             // Whether a backslash escapes, and what, differs between parsers.
             let end = i + 1 + s[i + 1..].iter().position(|b| *b == b'"' || *b == b'\\')?;
@@ -100,7 +103,7 @@ fn params(s: &[u8]) -> Option<Params> {
             while s.get(i).is_some_and(|b| *b != b';') {
                 i += 1;
             }
-            let v = trim(&s[start..i], true, true);
+            let v = trim_blank(&s[start..i]);
             if v.iter().any(|b| b"\"\\".contains(b) || *b < b' ' || *b == 0x7f) {
                 return None;
             }
@@ -116,22 +119,45 @@ fn params(s: &[u8]) -> Option<Params> {
             return None;
         }
     }
-    // .NET sends the name twice. That is clear as long as both say the same.
-    if let [.., (n, plain), (x, ext)] = &out.list[..] {
-        if n == b"filename" && x == b"filename*" && out.list.iter().filter(|p| p.0.contains(&b'*')).count() == 1
-            && plain.iter().all(|b| is_token(*b)) && ext.strip_prefix(b"utf-8''") == Some(&plain[..])
-        {
-            out.list.pop();
-            out.doubtful = out.list.iter().any(|p| has_encoded_word(&p.1));
-        }
-    }
     Some(out)
 }
 
+/// Parameters of a Content-Disposition. .NET sends the file name twice, which
+/// is clear as long as both say the same. Any other doubt stays.
+fn disposition(s: &[u8]) -> Option<Params> {
+    let mut p = params(s)?;
+    if let [.., (n, plain), (x, ext)] = &p.list[..] {
+        if n == b"filename" && x == b"filename*" && plain.iter().all(|b| matches!(b, b' '..=b'~') && *b != b'%')
+            && ext.get(..7).is_some_and(|e| e.eq_ignore_ascii_case(b"utf-8''")) && percent_decode(&ext[7..]) == *plain
+        {
+            p.list.pop();
+            p.doubtful = p.doubtful_before_last;
+        }
+    }
+    Some(p)
+}
+
+fn percent_decode(s: &[u8]) -> Vec<u8> {
+    let hex = |b: Option<&u8>| b.and_then(|b| (*b as char).to_digit(16));
+    let (mut out, mut i) = (Vec::with_capacity(s.len()), 0);
+    while i < s.len() {
+        match (s[i], hex(s.get(i + 1)), hex(s.get(i + 2))) {
+            (b'%', Some(a), Some(b)) => {
+                out.push((a * 16 + b) as u8);
+                i += 3;
+            }
+            (b, ..) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 pub fn boundary(content_type: &[u8]) -> Result<Vec<u8>, &'static str> {
-    let media = content_type.split(|b| *b == b';').next().unwrap_or(b"");
     let p = params(content_type).ok_or("multipart: bad Content-Type")?;
-    if p.doubtful || !trim(media, true, true).eq_ignore_ascii_case(b"multipart/form-data") {
+    if p.doubtful || !media_type(content_type).eq_ignore_ascii_case(b"multipart/form-data") {
         return Err("multipart: ambiguous Content-Type");
     }
     let mut all = p.list.iter().filter(|p| p.0 == b"boundary").map(|p| &p.1);
@@ -147,9 +173,13 @@ pub fn boundary(content_type: &[u8]) -> Result<Vec<u8>, &'static str> {
     }
     // PHP takes the first `boundary` anywhere in the header. Blanks around `=`,
     // and commas or blanks outside quotes, end the value for some parsers.
-    let at = find(&content_type.to_ascii_lowercase(), b"boundary").unwrap_or(0) + 8;
-    let rest = &content_type[at..];
-    let plain = rest.strip_prefix(b"=").is_some_and(|r| r.starts_with(b)) && !b.contains(&b',') && !b.contains(&b' ');
+    let at = find(&content_type.to_ascii_lowercase(), b"boundary").unwrap_or(0);
+    if !trim_blank(&content_type[..at]).ends_with(b";") {
+        return Err("multipart: ambiguous boundary");
+    }
+    let rest = &content_type[at + 8..];
+    let plain = rest.strip_prefix(b"=").and_then(|r| r.strip_prefix(&b[..])).is_some_and(|r| matches!(r.first(), None | Some(b';' | b' ' | b'\t')))
+        && !b.contains(&b',') && !b.contains(&b' ');
     if !plain && !rest.strip_prefix(b"=\"").and_then(|r| r.strip_prefix(&b[..])).is_some_and(|r| r.starts_with(b"\"")) {
         return Err("multipart: ambiguous boundary");
     }
@@ -164,9 +194,18 @@ pub fn ascii_based(charset: &[u8]) -> bool {
         || [&b"iso-8859-"[..], b"windows-125", b"euc-", b"koi8-"].iter().any(|p| c.starts_with(p))
 }
 
+/// What stands before the parameters of a Content-Type.
+pub fn media_type(content_type: &[u8]) -> &[u8] {
+    trim_blank(content_type.split(|b| *b == b';').next().unwrap_or(b""))
+}
+
 /// The charset parameter of a Content-Type, if there is one.
 pub fn charset(content_type: &[u8]) -> Result<Option<Vec<u8>>, &'static str> {
-    let p = params(content_type).ok_or("bad Content-Type")?;
+    // PHP ends the media type at a blank or comma, others do not.
+    if media_type(content_type).iter().any(|b| b" \t,".contains(b)) {
+        return Err("ambiguous Content-Type");
+    }
+    let p = params(content_type).filter(|p| !p.doubtful).ok_or("bad Content-Type")?;
     let mut all = p.list.into_iter().filter(|p| p.0 == b"charset").map(|p| p.1);
     let first = all.next();
     if all.next().is_some() { Err("more than one charset") } else { Ok(first) }
@@ -248,10 +287,10 @@ pub fn multipart(body: &[u8], content_type: &[u8], max_parts: usize) -> Result<M
                 m.strict_error |= c == 0 || !h[..c].iter().all(|b| is_token(*b));
                 let header = trim(&h[..c], true, true).to_ascii_lowercase();
                 if header == b"content-transfer-encoding" {
-                    let v = trim(&h[c + 1..], true, true).to_ascii_lowercase();
+                    let v = trim_blank(&h[c + 1..]).to_ascii_lowercase();
                     m.strict_error |= !matches!(&v[..], b"7bit" | b"8bit" | b"binary");
                 } else if header == b"content-type" {
-                    let v = trim(&h[c + 1..], true, true);
+                    let v = trim_blank(&h[c + 1..]);
                     m.strict_error |= v.get(..10).is_some_and(|v| v.eq_ignore_ascii_case(b"multipart/"))
                         || !charset(v).is_ok_and(|c| c.is_none_or(|c| ascii_based(&c)));
                 } else if header == b"content-disposition" {
@@ -259,11 +298,11 @@ pub fn multipart(body: &[u8], content_type: &[u8], max_parts: usize) -> Result<M
                         return Err("multipart: repeated Content-Disposition");
                     }
                     seen = true;
-                    let value = trim(&h[c + 1..], true, true);
+                    let value = trim_blank(&h[c + 1..]);
                     let kind = value.split(|b| *b == b';').next().unwrap_or(b"");
-                    m.strict_error |= !trim(kind, true, true).eq_ignore_ascii_case(b"form-data");
+                    m.strict_error |= !trim_blank(kind).eq_ignore_ascii_case(b"form-data");
                     let mut names = 0;
-                    let p = params(value).ok_or("multipart: bad Content-Disposition")?;
+                    let p = disposition(value).ok_or("multipart: bad Content-Disposition")?;
                     m.strict_error |= p.doubtful || p.loose;
                     for (k, v) in p.list {
                         match k.as_slice() {
@@ -400,7 +439,7 @@ impl Json<'_> {
         // Each value repeats the names of everything around it, so a short body
         // could otherwise turn into gigabytes of names to inspect.
         self.names += path.len();
-        let by_count = (self.max_items * NAME_BYTES_PER_ITEM).max(FREE_NAME_BYTES);
+        let by_count = self.max_items.saturating_mul(NAME_BYTES_PER_ITEM).max(FREE_NAME_BYTES);
         if self.names > by_count.min(FREE_NAME_BYTES + 4 * self.s.len()) {
             return Err("json: names are too long");
         }
@@ -762,6 +801,7 @@ mod tests {
         assert!(json(&doc(230, 900), 64, 1000).is_err(), "2 kB must not become 200 kB");
         assert!(json(&doc(60, 900), 64, 1000).is_ok());
         assert!(json(&doc(20_000, 2), 64, 1000).is_ok());
+        assert!(json(&doc(60, 900), 64, usize::MAX).is_ok());
     }
 
     const CT: &[u8] = b"multipart/form-data; boundary=x";
@@ -793,6 +833,11 @@ mod tests {
             "form-data; name=\"q\"; filename=b; filename*=utf-8''b.php",
             "form-data; name=\"q\"; filename=\"=?utf-8?B?Yi5waHA=?=\"",
             "form-dataX; name=\"q\"; filename=\"b\"",
+            // What looks like the pair of .NET must not hide an earlier doubt.
+            "form-data; name=\"q\"; a='; filename=b; filename*=utf-8''b",
+            "form-data; name=\"q\"; a=\"\\\"\"; filename=\"b\"; filename*=utf-8''b",
+            "form-data; name=\"q\"; filename=\"b%41\"; filename*=utf-8''bA",
+            "form-data; name=\"q\"; filename=b\x0b",
         ] {
             assert!(noticed(&(part(d, "PAYLOAD") + "--x--\r\n"), CT), "{d}");
         }
@@ -816,7 +861,8 @@ mod tests {
         for p in [
             "boundary= \"abc\"", "boundary =abc", "boundary=a,b", "boundary=a b", "boundary=\"a\\\\b\"", "boundary=\"abc\"d", "boundary=\"abc ",
             "boundary=\"abc \"", "boundary=", "boundary=a; boundary=b", "boundary=a; boundary*=utf-8''b", "xboundary=a; boundary=b",
-            "a=\"boundary=b\"; boundary=c", "; boundary=a", "a; boundary=b",
+            "a=\"boundary=b\"; boundary=c", "a=\"boundary=xZ\"; boundary=x", "a=\"; boundary=xZ\"; boundary=x",
+            "boundary=x'y; filename=a; filename*=utf-8''a", "; boundary=a", "a; boundary=b",
         ] {
             assert!(boundary(format!("multipart/form-data; {p}").as_bytes()).is_err(), "{p}");
         }
@@ -830,6 +876,7 @@ mod tests {
             (part("form-data; name=\"f\"; filename=\"\"\r\nContent-Type: application/octet-stream", ""), 1, 0),
             (part("form-data; name=\"f\"; filename=\"b\u{e1}o c\u{e1}o; m\u{1edb}i.pdf\"\r\nContent-Type: application/pdf", "--y\n\r-- x"), 1, 0),
             (part("form-data; name=f; filename=a.txt; filename*=utf-8''a.txt", "1"), 1, 0),
+            (part("form-data; name=f; filename=\"my file (1).txt\"; filename*=utf-8''my%20file%20%281%29.txt", "1"), 1, 0),
             (part("form-data; name=\"a[]\"", "it's; \\ \"x\"") + &part("form-data; name=\"b\"\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: 8bit", "\u{1edb}"), 0, 2),
         ] {
             let m = multipart((body.clone() + "--x--").as_bytes(), CT, 99).unwrap();

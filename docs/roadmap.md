@@ -20,7 +20,7 @@ The target is enterprise sites with high traffic, [ADR 9](adr/0009-enterprise-hi
 
 For large sites, in this order:
 
-1. Lower the cost of JSON bodies with many fields; detection of SQL injection dominates there.
+1. Lower the cost of SQL injection detection. It dominates for JSON bodies with many fields and is the largest part of the worst case, a few tenths of a second per 100 kB of text.
 2. Metrics: requests, decisions, rule hits, inspection time, tracker use.
 3. Try a new or changed rule in detection mode while the others block, and block for a share of the traffic only.
 4. Packages for common nginx versions.

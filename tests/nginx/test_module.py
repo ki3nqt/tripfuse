@@ -533,6 +533,17 @@ SecRule TX:agent_id "@streq https://agent.test" "id:41,phase:1,pass,nolog,setvar
             last = self.curl(f"/missing{i}")
         self.assertEqual(last, "403")
 
+    def test_error_page_with_an_engine_of_its_own_does_not_hide_a_probe(self):
+        for own in ("", "tripfuse detect;"):  # the same transaction, or a new one
+            with self.subTest(own):
+                self.start(http="tripfuse_tracker_zone t:1m; tripfuse on; tripfuse_rules_file rules.conf;",
+                           location="tripfuse_tracker zone=t paths=20 errors=10 hits=3; proxy_intercept_errors on;",
+                           server=f"error_page 404 /e.html; location = /e.html {{ {own} return 200 'none'; }}")
+                for i in range(25):
+                    last = self.curl(f"/missing{i}")
+                self.assertEqual(last, "403")
+                self.stop()
+
     def test_redirect_into_a_location_with_a_tracker(self):
         """Same rules and mode, so the transaction goes on; holds still count."""
         same = "tripfuse on; tripfuse_rules_file rules.conf;"

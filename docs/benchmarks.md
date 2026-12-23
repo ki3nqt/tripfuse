@@ -17,6 +17,8 @@ python3 bench/bench.py --nginx $NGINX_PREFIX --crs /path/to/coreruleset
 
 Requests per second with 16 connections, and median latency with one connection. One nginx worker, small static file, CRS at paranoia level 1, blocking on.
 
+The load generator is a closed loop: a connection sends its next request when it has the answer. So a stalled server also slows the load down, and the 99th percentile that `bench.py` prints looks better than what independent clients would see. The table above is from before the script printed it.
+
 ## Versions
 
 nginx 1.30.9, OWASP CRS 4.32.0, tripfuse 0.2.0, ModSecurity 3.0.16 with PCRE2, YAJL and libxml2, ModSecurity-nginx from its main branch, everything built with default options. A virtual machine with two CPU cores; the load generator ran on the same machine.

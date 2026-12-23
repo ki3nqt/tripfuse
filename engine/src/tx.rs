@@ -242,14 +242,14 @@ impl Tx {
         self.put(Var::ReqHeadersNames, name, name);
         if name.eq_ignore_ascii_case(b"cookie") {
             for c in value.split(|b| *b == b';') {
-                let c = transform::trim(c, true, true);
+                let c = transform::trim_blank(c);
                 if c.is_empty() {
                     continue;
                 }
                 // Without `=`, browsers and Python take the text for the value of
                 // a cookie without a name, others for a name. Rules see both.
                 let (name, value) = match c.iter().position(|b| *b == b'=') {
-                    Some(i) => (transform::trim(&c[..i], true, true), transform::trim(&c[i + 1..], true, true)),
+                    Some(i) => (transform::trim_blank(&c[..i]), transform::trim_blank(&c[i + 1..])),
                     None => (c, c),
                 };
                 self.put(Var::Cookies, name, value);
@@ -259,7 +259,7 @@ impl Tx {
             self.set(Var::ServerName, &server_name(value));
         } else if name.eq_ignore_ascii_case(b"content-type") {
             self.content_types += 1;
-            self.content_type = transform::trim(value, true, true).to_vec();
+            self.content_type = transform::trim_blank(value).to_vec();
         }
     }
 
@@ -289,15 +289,12 @@ impl Tx {
     /// Chosen by a rule, or else by Content-Type.
     fn body_processor(&self) -> Option<Processor> {
         self.processor.or_else(|| {
-            let ct = self.content_type.to_ascii_lowercase();
-            if ct.starts_with(b"application/x-www-form-urlencoded") {
-                Some(Processor::Urlencoded)
-            } else if ct.starts_with(b"multipart/form-data") {
-                Some(Processor::Multipart)
-            } else if self.rules.cfg.naxsi && ct.starts_with(b"application/json") {
-                Some(Processor::Json) // NAXSI needs no rule for this
-            } else {
-                None
+            match &body::media_type(&self.content_type).to_ascii_lowercase()[..] {
+                b"application/x-www-form-urlencoded" => Some(Processor::Urlencoded),
+                b"multipart/form-data" => Some(Processor::Multipart),
+                // NAXSI needs no rule for this
+                b"application/json" if self.rules.cfg.naxsi => Some(Processor::Json),
+                _ => None,
             }
         })
     }
@@ -316,6 +313,7 @@ impl Tx {
         const NO_FILES: &str = "body without files is over SecRequestBodyNoFilesLimit";
         if proc != Some(Processor::Multipart) && data.len() > no_files {
             self.set(Var::InboundOverflow, b"1");
+            self.set(Var::Body, data);
             self.body_error(NO_FILES);
             return;
         }
@@ -323,7 +321,7 @@ impl Tx {
         if self.content_types > 1 {
             self.body_error("more than one Content-Type");
         }
-        if proc.is_some() && !body::charset(&self.content_type).is_ok_and(|c| c.is_none_or(|c| body::ascii_based(&c))) {
+        if !self.content_type.is_empty() && !body::charset(&self.content_type).is_ok_and(|c| c.is_none_or(|c| body::ascii_based(&c))) {
             self.body_error("charset of the body is not supported");
         }
         let (depth, max) = (self.rules.cfg.json_depth, self.rules.cfg.max_args);
@@ -1074,9 +1072,23 @@ SecRule TX:s "@eq 10" "id:2,phase:2,pass,log""#;
         assert!(!failed(&[("Content-Type", form)]));
         assert!(!failed(&[("Content-Type", "application/x-www-form-urlencoded; charset=\"UTF-8\"")]));
         assert!(failed(&[("Content-Type", form), ("Content-Type", "text/plain")]));
+        for t in ["application/json; charset*=utf-8''utf-7", "text/plain; charset=utf-7", "application/x-www-form-urlencoded, multipart/form-data; boundary=x",
+            "application/x-www-form-urlencoded x"] {
+            assert!(failed(&[("Content-Type", t)]), "{t}");
+        }
+        for t in ["text/plain", "application/grpc+proto", "application/x-amz-json-1.1", "application/ld+json; profile=\"http://a.example/b\"",
+            "multipart/related; type=\"application/xop+xml\"; start=\"<a@b>\"; boundary=\"u:1\"", "application/soap+xml; charset=utf-8; action=\"urn:x\""] {
+            assert!(!failed(&[("Content-Type", t)]), "{t}");
+        }
         for c in ["utf-7", "utf-16le", "ibm037", "utf-8; charset=utf-7"] {
             assert!(failed(&[("Content-Type", &format!("{form}; charset={c}"))]), "{c}");
         }
+    }
+
+    #[test]
+    fn cookie_names_keep_what_is_not_a_blank() {
+        let t = after_request(b"/", &[("Cookie", " a = 1 ;\x0bb=2")], b"");
+        assert_eq!(values(&t, Var::Cookies), ["a=1", "\x0bb=2"]);
     }
 
     #[test]

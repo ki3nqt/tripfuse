@@ -72,6 +72,7 @@ typedef struct {
     uint32_t      rule;
     uint32_t      earlier;       /* rule that matched before an internal redirect */
     loc_conf_t   *conf;          /* of the last location that inspected */
+    loc_conf_t   *counted;       /* the last one that has a tracker */
     ngx_str_t     uri;           /* last one compared with the decoys */
     ngx_str_t     redirect;      /* Location of a refusal, until it is sent */
     tf_rules     *rules;         /* what this transaction was started with */
@@ -85,6 +86,7 @@ typedef struct {
     unsigned      verified:1;
     unsigned      decoy:1;
     unsigned      client_held:1;
+    unsigned      pqc_log:1;
     unsigned      pqc:2;         /* 0 unknown, 1 classical, 2 post-quantum */
 } ctx_t;
 
@@ -564,9 +566,10 @@ body_ready(ngx_http_request_t *r)
 }
 
 
-/* The body as one block, at most `limit` bytes of it. */
+/* The body as one block, at most `limit` bytes of it. With `whole` set, nothing
+ * is copied from a body that is longer. */
 static ngx_int_t
-collect_body(ngx_http_request_t *r, size_t limit, tf_str *out, int *overflow, u_char **copy)
+collect_body(ngx_http_request_t *r, size_t limit, ngx_uint_t whole, tf_str *out, int *overflow, u_char **copy)
 {
     off_t         at, total = 0;
     size_t        n, want;
@@ -584,8 +587,11 @@ collect_body(ngx_http_request_t *r, size_t limit, tf_str *out, int *overflow, u_
     for (cl = r->request_body->bufs; cl; cl = cl->next) {
         total += ngx_buf_size(cl->buf);
     }
-    if (total > (off_t) limit) {
+    if ((uint64_t) total > limit) {
         *overflow = 1;
+        if (whole) {
+            return NGX_OK;
+        }
         total = limit;
     }
     want = (size_t) total;
@@ -769,6 +775,11 @@ check_client(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
     ngx_uint_t   i;
 
     ctx->conf = conf;
+    if (conf->tracker) {
+        /* An error page without a tracker does not make a probe disappear. */
+        ctx->counted = conf;
+    }
+    ctx->pqc_log |= (conf->pqc == PQC_LOG);
     ctx->uri = r->uri;
     ctx->client_held = 0;
     ctx->decoy = 0;
@@ -840,7 +851,8 @@ inspect(ngx_http_request_t *r)
 {
     int                        overflow, partial;
     u_char                    *copy = NULL;
-    ngx_uint_t                 fresh = 0;
+    ngx_uint_t                 fresh = 0, pqc_log = 0;
+    loc_conf_t                *counted = NULL;
     ctx_t                     *ctx;
     size_t                     limit;
     tf_str                     body;
@@ -878,6 +890,8 @@ inspect(ngx_http_request_t *r)
         if (earlier == 0) {
             earlier = ctx->earlier;
         }
+        counted = ctx->counted;
+        pqc_log = ctx->pqc_log;
         write_log(r, ctx);
         ctx_cleanup(ctx);
         ctx = NULL;
@@ -888,6 +902,8 @@ inspect(ngx_http_request_t *r)
             return engine_failed(r, conf, ctx);
         }
         ctx->earlier = earlier;
+        ctx->counted = counted;
+        ctx->pqc_log = pqc_log;
         fresh = 1;
     }
 
@@ -943,7 +959,7 @@ inspect(ngx_http_request_t *r)
 
     ctx->request_done = 1;
     if (ctx->body_read) {
-        if (collect_body(r, limit, &body, &overflow, &copy) != NGX_OK) {
+        if (collect_body(r, limit, !partial && tf_tx_blocking(ctx->tx) == 1, &body, &overflow, &copy) != NGX_OK) {
             return engine_failed(r, conf, ctx);
         }
         if (overflow && !partial && tf_tx_blocking(ctx->tx) == 1) {
@@ -1158,6 +1174,12 @@ body_filter(ngx_http_request_t *r, ngx_chain_t *in)
     }
     ctx->holding = 0;
 
+    if (ctx->held_size > limit && reject && tf_tx_blocking(ctx->tx) == 1) {
+        ctx->blocked = 1;
+        ctx->held = NULL;
+        return refuse_response(r, NGX_HTTP_INTERNAL_SERVER_ERROR);
+    }
+
     body.len = ngx_min(ctx->held_size, limit);
     p = ngx_palloc(r->pool, body.len + 1);
     if (p == NULL) {
@@ -1170,11 +1192,6 @@ body_filter(ngx_http_request_t *r, ngx_chain_t *in)
         n -= k;
     }
 
-    if (ctx->held_size > limit && reject && tf_tx_blocking(ctx->tx) == 1) {
-        ctx->blocked = 1;
-        ctx->held = NULL;
-        return refuse_response(r, NGX_HTTP_INTERNAL_SERVER_ERROR);
-    }
     tf_tx_response_body(ctx->tx, body, ctx->held_size > limit);
     ngx_pfree(r->pool, (void *) body.data);
     rc = run_phase(r, conf, ctx, 4);
@@ -1198,16 +1215,13 @@ body_filter(ngx_http_request_t *r, ngx_chain_t *in)
 static ngx_int_t
 log_handler(ngx_http_request_t *r)
 {
-    ctx_t       *ctx;
-    uint32_t     rule;
-    loc_conf_t  *conf;
+    ctx_t     *ctx;
+    uint32_t   rule;
 
     ctx = find_ctx(r);
-    if (ctx == NULL || ctx->tx == NULL || ctx->conf == NULL) {
+    if (ctx == NULL || ctx->tx == NULL) {
         return NGX_OK;
     }
-    /* Not that of the current location, which may be an error page's. */
-    conf = ctx->conf;
     if (!ctx->headers_seen) {
         tf_tx_response_status(ctx->tx, (int) (r->err_status ? r->err_status : r->headers_out.status),
                               str(r->http_protocol));
@@ -1222,10 +1236,12 @@ log_handler(ngx_http_request_t *r)
     if (rule) {
         ctx->rule = rule;
     }
-    if (conf->pqc == PQC_LOG && ctx->pqc == 1) {
+    if (ctx->pqc_log && ctx->pqc == 1) {
         ngx_log_error(NGX_LOG_INFO, r->connection->log, 0, "tripfuse: key exchange is not post-quantum");
     }
-    tracker_update(r, conf, ctx, rule != 0);
+    if (ctx->counted) {
+        tracker_update(r, ctx->counted, ctx, rule != 0);
+    }
     return NGX_OK;
 }
 

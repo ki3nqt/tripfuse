@@ -618,6 +618,15 @@ pub fn trim(mut s: &[u8], left: bool, right: bool) -> &[u8] {
     s
 }
 
+/// Without blanks at both ends, as HTTP defines them: space and tab only.
+/// Applications keep other control characters as part of a name.
+pub fn trim_blank(mut s: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t', rest @ ..] | [rest @ .., b' ' | b'\t'] = s {
+        s = rest;
+    }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
