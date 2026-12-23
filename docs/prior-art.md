@@ -49,7 +49,7 @@ Read, not run by us.
 | Project | Idea | For us |
 |---|---|---|
 | CrowdSec | Certain rules answer at once, doubtful ones run on a copy after the response | Would need a thread pool in nginx, or it still occupies the worker |
-| [libddwaf](https://github.com/DataDog/libddwaf) (C++, Datadog) | Every evaluation has a time budget | Worth having, but the rest of the request must then be refused, not waved through |
+| [libddwaf](https://github.com/DataDog/libddwaf) (C++, Datadog) | Every evaluation has a time budget | Built as `tripfuse_time_limit`: processor time instead of time on the wall, and the request is refused instead of waved through |
 | [Tempesta FW](https://github.com/tempesta-tech/tempesta) (kernel module) | TLS and HTTP fingerprints instead of addresses, logs analysed in ClickHouse, clients blocked by fingerprint | Fingerprint as a field in events first |
 | [Zen](https://github.com/AikidoSec/firewall-node) | Runs in the application and sees whether input reaches a query | Not possible from nginx |
 | [PingWAF](https://github.com/shuaiZend/PingWAF), [Pingoo](https://github.com/pingooio/pingoo) (Rust) | Replace nginx; PingWAF distributes policies to many nodes | Another target. PingWAF has a policy for post-quantum key exchange too |
@@ -81,7 +81,7 @@ What an enterprise site needs and tripfuse does not have yet. **A** blocks produ
 | A | No review by a person, no fuzzing, no long run | [Plan for 0.3](plans/0.3.md), packages 2, 3 and 5 | Coraza connector: fuzzing and sanitizers in CI |
 | A | Known attacks on other engines not tried on ours | The ModSecurity advisories are mostly about bodies and transformations, where our own two bypasses were too. Passing all CRS tests does not cover them | ModSecurity advisories |
 | A | False positives on real traffic unknown | No trial yet | - |
-| A | One large request blocks a worker | Up to 550 ms for 1.5 MB, 1.8 ms for 2.4 kB of JSON, [benchmarks](benchmarks.md) | Separate process: open-appsec, CrowdSec |
+| B | One large request blocks a worker for up to `tripfuse_time_limit`, 250 ms by default | README, known limits | Separate process: open-appsec, CrowdSec |
 | B | No structured events, no metrics | Only error log lines and five variables | F5, CrowdSec |
 | B | All or nothing when rules change | `detect` or `on` per location, nothing per rule or share of traffic | F5: staged signatures |
 | B | Holds and counters end at one server | Shared memory of one nginx | CrowdSec: distributed decisions |

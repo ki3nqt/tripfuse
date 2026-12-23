@@ -3,6 +3,7 @@
 ## After the decoy files of 2026-12-23
 
 - **Restart nginx, do not only reload it.** The tracker zone has a new layout, and a reload keeps the old memory.
+- Inspection of one request now ends after 250 ms of processor time, and the request is refused. Bodies of several megabytes without files can take that long. Look for the reason `time` in `detect` mode, and set `tripfuse_time_limit` in the locations that need more.
 - `$tripfuse_action` can be `answered`, and the event has the fields `planted` and `fetched_by`. Nothing changes without `tripfuse_decoy_file`.
 
 ## After the performance work of 2026-12-23

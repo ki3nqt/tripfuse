@@ -84,6 +84,7 @@ server {
 | `tripfuse_rules_file FILE` | Load rules. Repeats add up, also across nested blocks |
 | `tripfuse_rules 'TEXT'` | Rules written in the nginx configuration |
 | `tripfuse_fail_open on \| off` | Pass requests if the engine fails. Default `off` |
+| `tripfuse_time_limit TIME` | Processor time for inspecting one request, over all phases. Default `250ms`, `0` for no limit. A request that needs more is refused, and in `detect` mode reported, with the reason `time` |
 | `tripfuse_agents FILE` | Accepted agents and their Ed25519 keys, [example](examples/agents.json) |
 | `tripfuse_decoy PATH ...` | Paths nobody should open. The answer is 404 and the client is held |
 | `tripfuse_decoy_file PATH FILE` | A decoy that answers with the content of FILE and planted credentials, see [below](#decoy-files). In `http` and `server` |
@@ -109,7 +110,7 @@ access_log logs/tripfuse.json tripfuse_json buffer=64k flush=1s if=$tripfuse_log
 {"time":"2026-01-01T12:00:00+00:00","client":"192.0.2.1","method":"GET","host":"shop.example","path":"/a","status":403,"action":"blocked","reason":"rule","score":5,"rules":[{"id":942100,"in":"ARGS:q"}],"rules_total":2}
 ```
 
-`action` is `blocked`, `detected`, `passed` or `answered` (with a decoy file). `reason` is `rule`, `denied` (deny list), `decoy`, `decoy_credential`, `held`, `key_exchange`, `size` or `error`. `agent` and `post_quantum` appear when known. The event names the places where rules matched instead of the values, and leaves out the query, because both can hold personal data. Names of parameters, cookies and paths come from the client, though: a cookie sent without a name appears with its text as the name. At most 16 rules are listed; `rules_total` has the full number. Use `escape=none`: the object is escaped already.
+`action` is `blocked`, `detected`, `passed` or `answered` (with a decoy file). `reason` is `rule`, `denied` (deny list), `decoy`, `decoy_credential`, `held`, `key_exchange`, `size`, `time` or `error`. `agent` and `post_quantum` appear when known. The event names the places where rules matched instead of the values, and leaves out the query, because both can hold personal data. Names of parameters, cookies and paths come from the client, though: a cookie sent without a name appears with its text as the name. At most 16 rules are listed; `rules_total` has the full number. Use `escape=none`: the object is escaped already.
 
 ### Decoy files
 
@@ -145,7 +146,7 @@ CheckRule "$XSS >= 8" BLOCK;
 ## Known limits
 
 - **Rules only find what they describe.** Inspecting requests reduces risk; it does not repair an application.
-- **CPU.** Inspection happens in the nginx worker. An ordinary request takes about a millisecond, but 100 kB of hostile text can take 0.2 s, during which that worker does nothing else. A few of those per second are enough to slow everyone down. Set `SecRequestBodyNoFilesLimit` as low as your forms and APIs allow, for example `32768`, and use `limit_req`.
+- **CPU.** Inspection happens in the nginx worker. An ordinary request takes about a millisecond, but 100 kB of hostile text can take 0.2 s, during which that worker does nothing else. `tripfuse_time_limit` ends it, a little late: one comparison is never interrupted, which can add some 20 ms for a text of 1 MB. A few such requests per second are still enough to slow everyone down. Set `SecRequestBodyNoFilesLimit` as low as your forms and APIs allow, for example `32768`, and use `limit_req`.
 - **Lists and proxies.** Lists and holds use the address nginx sees. Behind a load balancer, set up `ngx_http_realip_module`, or they apply to the balancer. Files are read when nginx starts or reloads.
 - **Shared addresses.** Behaviour is counted per IPv4 address or IPv6 /64. People behind one address are held together.
 - **Many addresses.** An attacker who spreads requests thinly stays below the behaviour limits. Rules and decoys still work.

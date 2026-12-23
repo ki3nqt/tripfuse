@@ -406,6 +406,7 @@ dependencies = [
  "aho-corasick",
  "base64",
  "ed25519-dalek",
+ "libc",
  "libinjectionrs 0.1.1",
  "libinjectionrs 0.1.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "md-5",

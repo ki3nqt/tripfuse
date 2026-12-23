@@ -315,6 +315,18 @@ pub unsafe extern "C" fn tf_tx_phase(t: *mut CTx, phase: c_int) -> c_int {
         if t.tx.run(phase as usize) { STOP } else { OK }
     })
 }
+/// Processor time for the whole transaction, in milliseconds.
+#[no_mangle]
+pub unsafe extern "C" fn tf_tx_limit_time(t: *mut CTx, ms: u64) -> c_int {
+    with(t, |t| {
+        t.tx.limit_time(std::time::Duration::from_millis(ms));
+        OK
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn tf_tx_out_of_time(t: *mut CTx) -> c_int {
+    with(t, |t| t.tx.out_of_time() as c_int)
+}
 #[no_mangle]
 pub unsafe extern "C" fn tf_tx_blocking(t: *mut CTx) -> c_int {
     with(t, |t| (t.tx.mode == Mode::On) as c_int)

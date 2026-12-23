@@ -2,6 +2,7 @@
 pub mod agent;
 mod bestfit;
 pub mod body;
+mod budget;
 pub mod decoys;
 pub mod ffi;
 pub mod lists;

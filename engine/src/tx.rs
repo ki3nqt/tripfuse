@@ -1,6 +1,7 @@
 //! One transaction: collects variables, runs the rules, remembers the outcome.
 
 use crate::body;
+use crate::budget::Budget;
 use crate::decoys::{Decoys, Used};
 use crate::seclang::*;
 use crate::transform::{self, find, T};
@@ -95,6 +96,7 @@ pub struct Tx {
     /// Looked for in every value of the request, as the rules see it.
     decoys: Option<Rc<Decoys>>,
     pub used: Used,
+    budget: Budget,
     /// Nothing of the request is still to come.
     complete: bool,
     /// Time spent per rule, for examples/profile.rs.
@@ -157,7 +159,7 @@ impl Tx {
             hits: vec![], verdict: None, would: None, allow_all: false, allow_request: false,
             removed: Default::default(), excluded: vec![], processor: None, force_body: false,
             body_access: c.body_access, resp_access: c.resp_access, remote: None, content_type: vec![], content_types: 0, body_failed: false,
-            resp_type: vec![], decoys: None, used: Used::default(), complete: false, #[cfg(feature = "trace")] trace: Default::default(), rules,
+            resp_type: vec![], decoys: None, used: Used::default(), budget: Budget::default(), complete: false, #[cfg(feature = "trace")] trace: Default::default(), rules,
         }
     }
 
@@ -206,6 +208,15 @@ impl Tx {
     }
 
     // -------------------------------------------------------------- input
+
+    /// Processor time for all phases together. When it is used up, a request is
+    /// refused: what was not examined must not pass as harmless.
+    pub fn limit_time(&mut self, limit: std::time::Duration) {
+        self.budget = Budget::new(limit);
+    }
+    pub fn out_of_time(&self) -> bool {
+        self.budget.over
+    }
 
     /// Call before anything of the request is passed in.
     pub fn watch(&mut self, decoys: Rc<Decoys>) {
@@ -344,7 +355,14 @@ impl Tx {
     }
 
     /// `overflow`: the body was longer than the limit and `data` is only its start.
-    pub fn request_body(&mut self, mut data: &[u8], overflow: bool) {
+    pub fn request_body(&mut self, data: &[u8], overflow: bool) {
+        self.budget.take(data.len());
+        self.parse_body(data, overflow);
+        self.budget.take(data.len());
+        self.budget.pause();
+    }
+
+    fn parse_body(&mut self, mut data: &[u8], overflow: bool) {
         let proc = self.body_processor();
         self.set(Var::BodyLength, data.len().to_string().as_bytes());
         self.set(Var::InboundOverflow, if overflow { b"1" } else { b"0" });
@@ -472,6 +490,7 @@ impl Tx {
             return known - 1;
         }
         let old = &self.texts[text as usize].bytes;
+        self.budget.take(old.len());
         let out = match transform::apply(t, old) {
             Some(new) if new[..] != old[..] => self.intern(&new),
             _ => text,
@@ -509,6 +528,7 @@ impl Tx {
             None => Rc::from([]),
             Some(p) => {
                 let bytes = &self.texts[text as usize].bytes[..];
+                self.budget.take(bytes.len());
                 let mut bits = p.start.clone();
                 for m in p.ac.find_overlapping_iter(bytes) {
                     for b in &p.bits[m.pattern().as_usize()] {
@@ -791,6 +811,9 @@ impl Tx {
 
         for t in link.targets.iter().filter(|t| !t.exclude && !t.count && !t.var.dynamic()) {
             for n in 0..self.vars[t.var as usize].len() {
+                if self.budget.over {
+                    return false;
+                }
                 let id = self.vars[t.var as usize][n];
                 let key = self.vals[id as usize].key.clone();
                 if !t.sel.matches(&key) || self.is_excluded(&link.targets, Some(rule.id), t.var, &key) {
@@ -814,6 +837,7 @@ impl Tx {
                         }
                         let v = self.texts[*stage as usize].bytes.clone();
                         let mut caps = link.capture.then(Vec::new);
+                        self.budget.take(v.len());
                         if self.test(&link.op, &v, &mut caps) != link.negate {
                             any = true;
                             self.on_match(link, name(), v, caps);
@@ -828,6 +852,7 @@ impl Tx {
                     }
                 }
                 let v = self.texts[text as usize].bytes.clone();
+                self.budget.take(v.len());
                 let mut caps = link.capture.then(Vec::new);
                 if self.test(&link.op, &v, &mut caps) != link.negate {
                     any = true;
@@ -841,6 +866,7 @@ impl Tx {
             let from = if link.multi { 0 } else { all.len() - 1 };
             for v in &all[from..] {
                 let mut caps = link.capture.then(Vec::new);
+                self.budget.take(v.len());
                 if self.test(&link.op, v, &mut caps) != link.negate {
                     any = true;
                     self.on_match(link, name.clone(), v.clone(), caps);
@@ -908,6 +934,21 @@ impl Tx {
 
     /// Runs one phase (1 to 5). Returns true if the request must be stopped.
     pub fn run(&mut self, phase: usize) -> bool {
+        let stop = !self.budget.over && self.run_rules(phase);
+        self.budget.pause();
+        if stop || !self.budget.over || phase == 5 || self.mode == Mode::Off || self.verdict.is_some() {
+            return stop;
+        }
+        let v = Verdict { rule: 0, action: Action::Deny(403) };
+        if self.mode == Mode::On {
+            self.verdict = Some(v);
+            return true;
+        }
+        self.would.get_or_insert(v);
+        false
+    }
+
+    fn run_rules(&mut self, phase: usize) -> bool {
         if self.mode == Mode::Off || (self.verdict.is_some() && phase != 5) || (self.allow_all && phase != 5)
             || (self.allow_request && phase <= 2)
         {
@@ -917,7 +958,7 @@ impl Tx {
         let rules = self.rules.clone();
         let items = &rules.phases[phase - 1];
         let mut i = 0;
-        while i < items.len() {
+        while i < items.len() && !self.budget.over {
             let Item::Rule(rule) = &items[i] else {
                 i += 1;
                 continue;

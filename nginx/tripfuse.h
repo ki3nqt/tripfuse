@@ -73,6 +73,8 @@ int    tf_tx_wants_response_body(tf_tx *t);
 int    tf_tx_response_body(tf_tx *t, tf_str data, int overflow);
 int    tf_tx_phase(tf_tx *t, int phase);
 int    tf_tx_blocking(tf_tx *t);
+int    tf_tx_limit_time(tf_tx *t, uint64_t ms);
+int    tf_tx_out_of_time(tf_tx *t);
 void   tf_tx_verdict(const tf_tx *t, int would, tf_verdict *out);
 size_t tf_tx_log(const tf_tx *t, size_t i, unsigned char *buf, size_t len);
 size_t tf_tx_event(const tf_tx *t, const tf_event *e, unsigned char *buf, size_t len);

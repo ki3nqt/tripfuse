@@ -678,6 +678,18 @@ class Events(Base):
             self.assertEqual(self.curl(path), "200")
         self.assertEqual([(e["action"], e["reason"]) for e in self.events()], [("detected", "rule"), ("detected", "decoy"), ("detected", "held")])
 
+    def test_time_for_one_request_is_limited(self):
+        slow = BASE.replace("100000", "5000000") + "".join(f'SecRule REQUEST_BODY "@rx (?i)x[a-m]+{i}[^n-z]+y" "id:{100 + i},phase:2,deny,t:none,t:lowercase"\n' for i in range(60))
+        where = "tripfuse MODE; tripfuse_rules_file rules.conf; tripfuse_time_limit LIMIT; proxy_pass http://127.0.0.1:%d;" % self.backend.server_port
+        self.start(http=self.HTTP.format(dir=self.dir), rules=slow, server="".join(
+            f"location /{mode}{limit} {{ {where.replace('MODE', mode).replace('LIMIT', limit)} }}\n" for mode in ("on", "detect") for limit in ("5ms", "0")))
+        (self.dir / "big").write_bytes(b"xabcdefg" * 250_000)
+        big = ["-H", "Content-Type: text/plain", "-H", "Expect:", "--data-binary", f"@{self.dir}/big"]
+        self.assertEqual(self.curl("/on5ms", "-d", "a=1"), "200")
+        self.assertEqual([self.curl(p, *big) for p in ("/on5ms", "/on0", "/detect5ms", "/detect0")], ["403", "200", "200", "200"])
+        self.assertEqual([(e["action"], e["reason"], e["path"]) for e in self.events()], [("blocked", "time", "/on5ms"), ("detected", "time", "/detect5ms")])
+        self.assertEqual(sorted(p for p, _ in Backend.seen), ["/detect0", "/detect5ms", "/on0", "/on5ms"])
+
     def test_events_cannot_be_forged_or_broken(self):
         self.start(http=self.HTTP.format(dir=self.dir), location=self.WHERE,
                    rules="".join(f'SecRule ARGS "@contains zz" "id:{100 + i},phase:1,pass,log"\n' for i in range(30)) + BASE)

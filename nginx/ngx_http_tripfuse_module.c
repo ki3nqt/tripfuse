@@ -27,7 +27,7 @@
 
 /* Why a request was refused, or would have been. */
 enum { NO_REASON, REASON_RULE, REASON_HELD, REASON_DECOY, REASON_DENIED, REASON_PQC, REASON_SIZE, REASON_ERROR,
-       REASON_CREDENTIAL };
+       REASON_CREDENTIAL, REASON_TIME };
 
 typedef struct {
     ngx_uint_t  is_file;
@@ -49,6 +49,7 @@ typedef struct {
     tf_rules       *rules;
     ngx_str_t       agents;
     ngx_flag_t      fail_open;
+    ngx_msec_t      time_limit;  /* 0 for none */
     ngx_uint_t      pqc;
     ngx_array_t    *decoys;      /* ngx_str_t */
     ngx_array_t    *decoy_files; /* ngx_keyval_t: path, file */
@@ -153,6 +154,8 @@ static ngx_command_t  commands[] = {
       NGX_HTTP_LOC_CONF_OFFSET, 0, NULL },
     { ngx_string("tripfuse_fail_open"), ANYWHERE|NGX_CONF_FLAG, ngx_conf_set_flag_slot,
       NGX_HTTP_LOC_CONF_OFFSET, offsetof(loc_conf_t, fail_open), NULL },
+    { ngx_string("tripfuse_time_limit"), ANYWHERE|NGX_CONF_TAKE1, ngx_conf_set_msec_slot,
+      NGX_HTTP_LOC_CONF_OFFSET, offsetof(loc_conf_t, time_limit), NULL },
     { ngx_string("tripfuse_pqc"), ANYWHERE|NGX_CONF_TAKE1, ngx_conf_set_enum_slot,
       NGX_HTTP_LOC_CONF_OFFSET, offsetof(loc_conf_t, pqc), pqc_modes },
     { ngx_string("tripfuse_decoy"), ANYWHERE|NGX_CONF_1MORE, set_decoy,
@@ -650,6 +653,9 @@ enforce(ngx_http_request_t *r, ctx_t *ctx)
     ctx->blocked = 1;
     ctx->reason = REASON_RULE;
     ctx->rule = v.rule;
+    if (v.rule == 0 && tf_tx_out_of_time(ctx->tx) == 1) {
+        ctx->reason = REASON_TIME;
+    }
 
     if (v.action == 2) {
         return NGX_HTTP_CLOSE;
@@ -671,7 +677,16 @@ enforce(ngx_http_request_t *r, ctx_t *ctx)
 static ngx_int_t
 run_phase(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx, int phase)
 {
-    switch (tf_tx_phase(ctx->tx, phase)) {
+    int  rc = tf_tx_phase(ctx->tx, phase);
+
+    if (tf_tx_out_of_time(ctx->tx) == 1) {
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0, "tripfuse: inspection took longer than %M ms, request %s",
+                      conf->time_limit, rc == TF_STOP ? "refused" : "passed on without the rest of it");
+        if (ctx->reason == NO_REASON) {
+            ctx->reason = REASON_TIME;
+        }
+    }
+    switch (rc) {
     case TF_OK:
         return NGX_DECLINED;
     case TF_STOP:
@@ -851,6 +866,7 @@ start(ngx_http_request_t *r, loc_conf_t *conf, ctx_t **out)
         return NGX_ERROR;
     }
 
+    tf_tx_limit_time(ctx->tx, conf->time_limit);
     if (conf->planted) {
         tf_tx_watch(ctx->tx, conf->planted);
     }
@@ -1585,7 +1601,7 @@ event(ngx_http_request_t *r, ctx_t *ctx, ngx_str_t *out)
     static ngx_str_t   reasons[] = {
         ngx_null_string, ngx_string("rule"), ngx_string("held"), ngx_string("decoy"), ngx_string("denied"),
         ngx_string("key_exchange"), ngx_string("size"), ngx_string("error"),
-        ngx_string("decoy_credential")
+        ngx_string("decoy_credential"), ngx_string("time")
     };
 
     if (reason == NO_REASON && (matched_rule(ctx) || ctx->earlier)) {
@@ -1732,6 +1748,7 @@ create_conf(ngx_conf_t *cf)
     c->mode = NGX_CONF_UNSET_UINT;
     c->pqc = NGX_CONF_UNSET_UINT;
     c->fail_open = NGX_CONF_UNSET;
+    c->time_limit = NGX_CONF_UNSET_MSEC;
     c->decoys = NGX_CONF_UNSET_PTR;
     c->tracker = NGX_CONF_UNSET_PTR;
     c->allow = NGX_CONF_UNSET_PTR;
@@ -1852,6 +1869,7 @@ merge_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_conf_merge_uint_value(conf->mode, prev->mode, MODE_OFF);
     ngx_conf_merge_uint_value(conf->pqc, prev->pqc, PQC_OFF);
     ngx_conf_merge_value(conf->fail_open, prev->fail_open, 0);
+    ngx_conf_merge_msec_value(conf->time_limit, prev->time_limit, 250);
     ngx_conf_merge_ptr_value(conf->decoys, prev->decoys, NULL);
     ngx_conf_merge_ptr_value(conf->tracker, prev->tracker, NULL);
     ngx_conf_merge_ptr_value(conf->allow, prev->allow, NULL);
