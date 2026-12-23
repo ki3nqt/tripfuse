@@ -229,6 +229,91 @@ class Requests(Base):
         self.assertEqual(self.curl("/try?a=attack"), "403")
         self.assertEqual(self.curl("/try?a=b"), "201")
 
+    LOCAL = "tripfuse on; tripfuse_rules_file rules.conf;"
+
+    def test_satisfy_any_does_not_overrule_a_refusal(self):
+        rules = BASE + 'SecRule ARGS "@contains login" "id:21,phase:1,deny,status:401"\nSecRule ARGS "@contains early" "id:22,phase:1,deny,status:403"\n'
+        track = "tripfuse_decoy /.env; tripfuse_tracker zone=t hold=60s;"
+        self.start(rules=rules, http="tripfuse_tracker_zone t:1m;", location=self.LOCAL + track + "satisfy any; allow all;",
+                   server=f"location /pq/ {{ {self.LOCAL} tripfuse_pqc require; satisfy any; allow all; proxy_pass http://127.0.0.1:1; }}")
+        self.assertEqual(self.curl("/?a=ok"), "200")
+        Backend.seen.clear()
+        self.assertEqual(self.curl("/?a=early"), "403")
+        self.assertEqual(self.curl("/?a=login"), "401")
+        self.assertEqual(self.curl("/?a=attack"), "403")
+        self.assertEqual(self.curl("/pq/"), "403")
+        with socket.create_connection(("127.0.0.1", self.port)) as s:
+            s.sendall(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 8\r\n\r\na=at")
+            time.sleep(0.2)
+            s.sendall(b"tack")
+            s.settimeout(5)
+            self.assertIn(b"403", s.recv(4096).split(b"\r\n")[0])
+        self.assertEqual(self.curl("/.env"), "404")
+        self.assertEqual(self.curl("/?a=ok"), "403")
+        self.assertEqual(Backend.seen, [])
+
+    def test_satisfy_any_still_asks_for_a_password(self):
+        self.start(location=self.LOCAL + "satisfy any; deny all; auth_basic x; auth_basic_user_file users;", check=True)
+        (self.dir / "users").write_text("u:{PLAIN}p\n")
+        self.assertEqual(self.curl("/"), "401")
+        self.assertEqual(self.curl("/", "-u", "u:p"), "200")
+        self.assertEqual(self.curl("/?a=attack", "-u", "u:p"), "403")
+
+    def test_refused_request_is_not_passed_on_by_an_error_page(self):
+        proxy = f"proxy_pass http://127.0.0.1:{self.backend.server_port};"
+        rules = Responses.RULES.replace("status:502", "status:403")
+        for own in ("", self.LOCAL):  # the error location may or may not have the engine on
+            for more in ("", "recursive_error_pages on;"):
+                with self.subTest(own=own, more=more):
+                    self.start(rules=rules, location=self.LOCAL, server=f"{more} error_page 403 @err; location @err {{ {own} {proxy} }}")
+                    Backend.seen.clear()
+                    self.assertIn(self.curl("/?a=attack"), ("403", "500"))
+                    self.assertIn(self.curl("/?b=1", "-d", "a=attack"), ("403", "500"))
+                    self.assertEqual(Backend.seen, [])
+                    self.assertNotEqual(self.curl("/leak"), "200")
+                    self.assertEqual([p for p, _ in Backend.seen], ["/leak"])
+                    self.assertEqual(self.curl("/?a=ok"), "200")
+                    self.stop()
+
+    def test_named_location_can_still_serve_an_error_page(self):
+        (self.dir / "html").mkdir()
+        (self.dir / "html/no.html").write_text("sorry")
+        self.start(location=self.LOCAL, server="error_page 403 @err; location @err { root html; try_files /no.html =403; }")
+        self.assertEqual((self.curl("/?a=attack"), self.body()), ("403", b"sorry"))
+
+    def test_redirect_into_a_stricter_location(self):
+        (self.dir / "strict.conf").write_text(BASE + 'SecRule ARGS "@contains special" "id:23,phase:2,deny,status:403"\n')
+        proxy = f"proxy_pass http://127.0.0.1:{self.backend.server_port};"
+        detect = self.LOCAL.replace("on;", "detect;", 1)
+        self.start(location=self.LOCAL, server=f"""
+            location /strict/ {{ tripfuse on; tripfuse_rules_file strict.conf; {proxy} }}
+            location /same/ {{ {self.LOCAL} {proxy} }}
+            location /pq/ {{ {self.LOCAL} tripfuse_pqc require; {proxy} }}
+            location /a {{ {self.LOCAL} try_files /nope /strict/x?$args; }}
+            location /b {{ {detect} try_files /nope /same/x?$args; }}
+            location /c {{ {self.LOCAL} try_files /nope /pq/x?$args; }}
+            location /d {{ {detect} try_files /nope /off/x?$args; }}
+            location /off/ {{ {proxy} }}""")
+        self.assertEqual(self.curl("/a?a=ok"), "200")
+        self.assertEqual(self.curl("/a", "-d", "a=ok"), "200")
+        self.assertEqual(Backend.seen[-1][1], b"a=ok")
+        self.assertEqual(self.curl("/d?a=attack"), "200")
+        Backend.seen.clear()
+        self.assertEqual(self.curl("/a?a=special"), "403")
+        self.assertEqual(self.curl("/a", "-d", "a=special"), "403")
+        self.assertEqual(self.curl("/b?a=attack"), "403")
+        self.assertEqual(self.curl("/c?a=ok"), "403")
+        self.assertEqual(Backend.seen, [])
+
+    def test_match_before_a_redirect_is_still_reported(self):
+        (self.dir / "other.conf").write_text("SecRuleEngine On\n")
+        self.start(location=self.LOCAL, server=f"""
+            location /other/ {{ tripfuse on; tripfuse_rules_file other.conf; proxy_pass http://127.0.0.1:{self.backend.server_port}; }}
+            location /a {{ {self.LOCAL.replace("on;", "detect;", 1)} try_files /nope /other/x?$args; }}""")
+        self.assertEqual(self.curl("/a?a=attack"), "200")
+        self.assertIn("200 detected 10", self.log("access.log"))
+        self.assertEqual(self.log().count('[id "10"]'), 1)
+
     def test_log_lines_cannot_be_forged(self):
         self.start(rules=BASE + '''SecRule ARGS "@contains zz" "id:20,phase:2,pass,log,logdata:'%{MATCHED_VAR}'"\n''')
         self.curl('/?a=zz%0A2026/01/01+[id+"999"]')

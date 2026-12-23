@@ -70,6 +70,9 @@ typedef struct {
     size_t        held_size;
     ngx_str_t     agent;
     uint32_t      rule;
+    uint32_t      earlier;       /* rule that matched before an internal redirect */
+    tf_rules     *rules;         /* what this transaction was started with */
+    ngx_uint_t    mode;
     unsigned      request_done:1;
     unsigned      waiting_body:1;
     unsigned      body_read:1;
@@ -675,6 +678,8 @@ start(ngx_http_request_t *r, loc_conf_t *conf, ctx_t **out)
     cln->handler = ctx_cleanup;
     cln->data = ctx;
     ctx->last = &ctx->held;
+    ctx->rules = conf->rules;
+    ctx->mode = conf->mode;
     *out = ctx;
     ngx_http_set_ctx(r, ctx, ngx_http_tripfuse_module);
 
@@ -750,27 +755,85 @@ start(ngx_http_request_t *r, loc_conf_t *conf, ctx_t **out)
 }
 
 
-static ngx_int_t
-access_handler(ngx_http_request_t *r)
+static void
+write_log(ngx_http_request_t *r, ctx_t *ctx)
 {
-    int          overflow, partial;
-    ctx_t       *ctx;
-    size_t       limit;
-    tf_str       body;
-    ngx_int_t    rc;
-    loc_conf_t  *conf;
+    size_t  i, n;
+    u_char  line[1400];
 
+    (void) tf_tx_phase(ctx->tx, 5);
+
+    for (i = 0; (n = tf_tx_log(ctx->tx, i, line, sizeof(line))) > 0; i++) {
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0, "tripfuse: %*s", n, line);
+    }
+}
+
+
+/* The rule that refused the request, or would have. 0 if there is none. */
+static uint32_t
+matched_rule(ctx_t *ctx)
+{
+    tf_verdict  v;
+
+    tf_tx_verdict(ctx->tx, 0, &v);
+    if (v.action == 0) {
+        tf_tx_verdict(ctx->tx, 1, &v);
+    }
+    return v.action ? v.rule : 0;
+}
+
+
+static ngx_int_t
+inspect(ngx_http_request_t *r)
+{
+    int                        overflow, partial;
+    ctx_t                     *ctx;
+    size_t                     limit;
+    tf_str                     body;
+    uint32_t                   earlier = 0;
+    ngx_int_t                  rc;
+    loc_conf_t                *conf;
+    ngx_http_core_loc_conf_t  *clcf;
+
+    if (r != r->main) {
+        return NGX_DECLINED;
+    }
     conf = ngx_http_get_module_loc_conf(r, ngx_http_tripfuse_module);
-    if (conf->mode == MODE_OFF || conf->rules == NULL || r != r->main) {
+    ctx = find_ctx(r);
+
+    if (ctx && ctx->blocked) {
+        /* This is the error page of a refused request. A named location keeps
+         * the original URI, arguments and body, so if it has a content handler
+         * such as proxy_pass, an application would get the refused request. */
+        clcf = ngx_http_get_module_loc_conf(r, ngx_http_core_module);
+        if (clcf->named && clcf->handler) {
+            ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                          "tripfuse: refused request not passed on to location \"%V\"", &clcf->name);
+            return r->err_status ? (ngx_int_t) r->err_status : NGX_HTTP_FORBIDDEN;
+        }
         return NGX_DECLINED;
     }
 
-    ctx = find_ctx(r);
+    if (conf->mode == MODE_OFF || conf->rules == NULL) {
+        return NGX_DECLINED;
+    }
+
+    if (ctx && ctx->tx && (ctx->rules != conf->rules || ctx->mode != conf->mode)) {
+        /* An internal redirect led to a location with a policy of its own. */
+        earlier = matched_rule(ctx);
+        if (earlier == 0) {
+            earlier = ctx->earlier;
+        }
+        write_log(r, ctx);
+        ctx_cleanup(ctx);
+        ctx = NULL;
+    }
 
     if (ctx == NULL) {
         if (start(r, conf, &ctx) != NGX_OK) {
             return engine_failed(r, conf, ctx);
         }
+        ctx->earlier = earlier;
         if (ctx->decoy && !ctx->client_held) {
             tracker_hold(r, conf);
         }
@@ -783,12 +846,6 @@ access_handler(ngx_http_request_t *r)
                 ctx->blocked = 1;     /* looks like an ordinary miss */
                 return NGX_HTTP_NOT_FOUND;
             }
-            if (conf->pqc == PQC_REQUIRE && ctx->pqc != 2) {
-                ctx->blocked = 1;
-                ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
-                              "tripfuse: refused, key exchange is not post-quantum");
-                return NGX_HTTP_FORBIDDEN;
-            }
         }
         rc = run_phase(r, conf, ctx, 1);
         if (rc != NGX_DECLINED) {
@@ -796,7 +853,15 @@ access_handler(ngx_http_request_t *r)
         }
     }
 
-    if (ctx->request_done || ctx->blocked) {
+    /* Outside the block above: a redirect can lead to a stricter location. */
+    if (conf->mode == MODE_ON && conf->pqc == PQC_REQUIRE && ctx->pqc != 2) {
+        ctx->blocked = 1;
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                      "tripfuse: refused, key exchange is not post-quantum");
+        return NGX_HTTP_FORBIDDEN;
+    }
+
+    if (ctx->request_done) {
         return NGX_DECLINED;
     }
 
@@ -835,6 +900,22 @@ access_handler(ngx_http_request_t *r)
     }
     tf_tx_request_body(ctx->tx, body, overflow);
     return run_phase(r, conf, ctx, 2);
+}
+
+
+/* With `satisfy any`, nginx only remembers a 401 or 403 from an access handler
+ * and lets the next one, such as `allow`, overrule it. So a refusal is carried
+ * out here instead of being returned. */
+static ngx_int_t
+access_handler(ngx_http_request_t *r)
+{
+    ngx_int_t  rc = inspect(r);
+
+    if (rc == NGX_DECLINED || rc == NGX_DONE) {
+        return rc;
+    }
+    ngx_http_finalize_request(r, rc);
+    return NGX_DONE;
 }
 
 
@@ -1040,11 +1121,8 @@ static ngx_int_t
 log_handler(ngx_http_request_t *r)
 {
     ctx_t       *ctx;
-    size_t       i, n;
-    u_char       line[1400];
-    ngx_uint_t   hits = 0;
+    uint32_t     rule;
     loc_conf_t  *conf;
-    tf_verdict   v;
 
     conf = ngx_http_get_module_loc_conf(r, ngx_http_tripfuse_module);
     ctx = find_ctx(r);
@@ -1055,26 +1133,20 @@ log_handler(ngx_http_request_t *r)
         tf_tx_response_status(ctx->tx, (int) (r->err_status ? r->err_status : r->headers_out.status),
                               str(r->http_protocol));
     }
-    (void) tf_tx_phase(ctx->tx, 5);
-
-    for (i = 0; (n = tf_tx_log(ctx->tx, i, line, sizeof(line))) > 0; i++) {
-        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0, "tripfuse: %*s", n, line);
-    }
+    write_log(r, ctx);
 
     /* What counts against a client is a request the policy would refuse. */
-    tf_tx_verdict(ctx->tx, 0, &v);
-    hits = (v.action != 0);
-    if (!hits) {
-        tf_tx_verdict(ctx->tx, 1, &v);
-        hits = (v.action != 0);
+    rule = matched_rule(ctx);
+    if (rule == 0) {
+        rule = ctx->earlier;
     }
-    if (hits) {
-        ctx->rule = v.rule;
+    if (rule) {
+        ctx->rule = rule;
     }
     if (conf->pqc == PQC_LOG && ctx->pqc == 1) {
         ngx_log_error(NGX_LOG_INFO, r->connection->log, 0, "tripfuse: key exchange is not post-quantum");
     }
-    tracker_update(r, conf, ctx, hits);
+    tracker_update(r, conf, ctx, rule != 0);
     return NGX_OK;
 }
 
@@ -1101,7 +1173,7 @@ variable(ngx_http_request_t *r, ngx_http_variable_value_t *v, uintptr_t data)
         tf_tx_verdict(ctx->tx, 1, &w);
         if (ctx->blocked) {
             ngx_str_set(&s, "blocked");
-        } else if (w.action) {
+        } else if (w.action || ctx->earlier) {
             ngx_str_set(&s, "detected");
         } else {
             ngx_str_set(&s, "passed");
@@ -1109,7 +1181,10 @@ variable(ngx_http_request_t *r, ngx_http_variable_value_t *v, uintptr_t data)
         break;
     case VAR_RULE:
         tf_tx_verdict(ctx->tx, ctx->blocked ? 0 : 1, &w);
-        if (w.action) {
+        if (w.action == 0) {
+            w.rule = ctx->earlier;
+        }
+        if (w.rule) {
             p = ngx_pnalloc(r->pool, NGX_INT32_LEN);
             if (p == NULL) {
                 return NGX_ERROR;
