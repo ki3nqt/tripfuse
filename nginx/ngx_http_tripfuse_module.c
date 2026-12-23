@@ -1,0 +1,1510 @@
+/*
+ * nginx module for the tripfuse WAF engine.
+ *
+ * Request:  access phase  -> phase 1, read body, phase 2
+ * Response: header filter -> phase 3; body filter -> phase 4 (body held back)
+ * Log:      log phase     -> phase 5, error log lines, client tracking
+ */
+
+#include <ngx_config.h>
+#include <ngx_core.h>
+#include <ngx_http.h>
+#include "tripfuse.h"
+
+#define MODE_OFF     0
+#define MODE_DETECT  1
+#define MODE_ON      2
+
+#define PQC_OFF      0
+#define PQC_LOG      1
+#define PQC_REQUIRE  2
+
+#define PATH_WORDS   4      /* 256-bit map of distinct paths */
+
+typedef struct {
+    ngx_uint_t  is_file;
+    ngx_str_t   value;
+} source_t;
+
+typedef struct {
+    ngx_shm_zone_t  *zone;
+    ngx_uint_t       paths;
+    ngx_uint_t       errors;
+    ngx_uint_t       hits;
+    time_t           window;
+    time_t           hold;
+} tracker_conf_t;
+
+typedef struct {
+    ngx_uint_t      mode;
+    ngx_array_t    *sources;     /* source_t */
+    tf_rules       *rules;
+    ngx_str_t       agents;
+    ngx_flag_t      fail_open;
+    ngx_uint_t      pqc;
+    ngx_array_t    *decoys;      /* ngx_str_t */
+    tracker_conf_t *tracker;
+} loc_conf_t;
+
+typedef struct {
+    ngx_rbtree_node_t  node;     /* key = crc32 of addr */
+    ngx_queue_t        queue;
+    u_char             addr[16];
+    time_t             window_start;
+    time_t             held_until;
+    uint64_t           paths[PATH_WORDS];
+    uint32_t           errors;
+    uint32_t           hits;
+} client_t;
+
+typedef struct {
+    ngx_rbtree_t       tree;
+    ngx_rbtree_node_t  sentinel;
+    ngx_queue_t        lru;
+} tracker_sh_t;
+
+typedef struct {
+    tf_tx        *tx;
+    ngx_chain_t  *held;          /* response body held for inspection */
+    ngx_chain_t **last;
+    size_t        held_size;
+    ngx_str_t     agent;
+    uint32_t      rule;
+    unsigned      request_done:1;
+    unsigned      waiting_body:1;
+    unsigned      body_read:1;
+    unsigned      blocked:1;
+    unsigned      headers_seen:1;
+    unsigned      holding:1;
+    unsigned      verified:1;
+    unsigned      decoy:1;
+    unsigned      client_held:1;
+    unsigned      pqc:2;         /* 0 unknown, 1 classical, 2 post-quantum */
+} ctx_t;
+
+static ngx_int_t init(ngx_conf_t *cf);
+static ngx_int_t add_variables(ngx_conf_t *cf);
+static void *create_conf(ngx_conf_t *cf);
+static char *merge_conf(ngx_conf_t *cf, void *parent, void *child);
+static char *set_source(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
+static char *set_tracker(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
+static char *set_decoy(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
+static char *set_agents(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
+static char *set_zone(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
+
+static ngx_http_output_header_filter_pt  next_header_filter;
+static ngx_http_output_body_filter_pt    next_body_filter;
+
+static ngx_conf_enum_t  modes[] = {
+    { ngx_string("off"), MODE_OFF },
+    { ngx_string("detect"), MODE_DETECT },
+    { ngx_string("on"), MODE_ON },
+    { ngx_null_string, 0 }
+};
+static ngx_conf_enum_t  pqc_modes[] = {
+    { ngx_string("off"), PQC_OFF },
+    { ngx_string("log"), PQC_LOG },
+    { ngx_string("require"), PQC_REQUIRE },
+    { ngx_null_string, 0 }
+};
+
+#define ANYWHERE  NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF
+
+static ngx_command_t  commands[] = {
+    { ngx_string("tripfuse"), ANYWHERE|NGX_CONF_TAKE1, ngx_conf_set_enum_slot,
+      NGX_HTTP_LOC_CONF_OFFSET, offsetof(loc_conf_t, mode), modes },
+    { ngx_string("tripfuse_rules_file"), ANYWHERE|NGX_CONF_TAKE1, set_source,
+      NGX_HTTP_LOC_CONF_OFFSET, 0, (void *) 1 },
+    { ngx_string("tripfuse_rules"), ANYWHERE|NGX_CONF_TAKE1, set_source,
+      NGX_HTTP_LOC_CONF_OFFSET, 0, NULL },
+    { ngx_string("tripfuse_agents"), ANYWHERE|NGX_CONF_TAKE1, set_agents,
+      NGX_HTTP_LOC_CONF_OFFSET, 0, NULL },
+    { ngx_string("tripfuse_fail_open"), ANYWHERE|NGX_CONF_FLAG, ngx_conf_set_flag_slot,
+      NGX_HTTP_LOC_CONF_OFFSET, offsetof(loc_conf_t, fail_open), NULL },
+    { ngx_string("tripfuse_pqc"), ANYWHERE|NGX_CONF_TAKE1, ngx_conf_set_enum_slot,
+      NGX_HTTP_LOC_CONF_OFFSET, offsetof(loc_conf_t, pqc), pqc_modes },
+    { ngx_string("tripfuse_decoy"), ANYWHERE|NGX_CONF_1MORE, set_decoy,
+      NGX_HTTP_LOC_CONF_OFFSET, 0, NULL },
+    { ngx_string("tripfuse_tracker_zone"), NGX_HTTP_MAIN_CONF|NGX_CONF_TAKE1, set_zone,
+      0, 0, NULL },
+    { ngx_string("tripfuse_tracker"), ANYWHERE|NGX_CONF_1MORE, set_tracker,
+      NGX_HTTP_LOC_CONF_OFFSET, 0, NULL },
+    ngx_null_command
+};
+
+static ngx_http_module_t  module_ctx = {
+    add_variables, init, NULL, NULL, NULL, NULL, create_conf, merge_conf
+};
+
+ngx_module_t  ngx_http_tripfuse_module = {
+    NGX_MODULE_V1, &module_ctx, commands, NGX_HTTP_MODULE,
+    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NGX_MODULE_V1_PADDING
+};
+
+
+static tf_str
+str(ngx_str_t s)
+{
+    tf_str  r;
+
+    r.data = s.data;
+    r.len = s.len;
+    return r;
+}
+
+
+/* ------------------------------------------------------- client tracking */
+
+static void
+client_insert(ngx_rbtree_node_t *temp, ngx_rbtree_node_t *node, ngx_rbtree_node_t *sentinel)
+{
+    ngx_rbtree_node_t  **p;
+
+    for ( ;; ) {
+        if (node->key != temp->key) {
+            p = (node->key < temp->key) ? &temp->left : &temp->right;
+        } else {
+            p = (ngx_memcmp(((client_t *) node)->addr, ((client_t *) temp)->addr, 16) < 0)
+                ? &temp->left : &temp->right;
+        }
+        if (*p == sentinel) {
+            break;
+        }
+        temp = *p;
+    }
+    *p = node;
+    node->parent = temp;
+    node->left = sentinel;
+    node->right = sentinel;
+    ngx_rbt_red(node);
+}
+
+
+/* IPv4 address, or the /64 of an IPv6 address: one client owns all of it. */
+static ngx_uint_t
+client_addr(ngx_http_request_t *r, u_char *addr)
+{
+    struct sockaddr  *sa = r->connection->sockaddr;
+
+    ngx_memzero(addr, 16);
+    if (sa->sa_family == AF_INET) {
+        addr[10] = addr[11] = 0xff;
+        ngx_memcpy(addr + 12, &((struct sockaddr_in *) sa)->sin_addr, 4);
+        return 1;
+    }
+#if (NGX_HAVE_INET6)
+    if (sa->sa_family == AF_INET6) {
+        struct in6_addr  *a = &((struct sockaddr_in6 *) sa)->sin6_addr;
+        ngx_memcpy(addr, a, IN6_IS_ADDR_V4MAPPED(a) ? 16 : 8);
+        return 1;
+    }
+#endif
+    return 0;
+}
+
+
+/* Call with the zone locked. Returns NULL if absent and not created. */
+static client_t *
+client_find(tracker_conf_t *t, u_char *addr, ngx_uint_t create)
+{
+    int                 rc;
+    time_t              now;
+    client_t           *c;
+    ngx_uint_t          i;
+    ngx_queue_t        *q;
+    tracker_sh_t       *sh = t->zone->data;
+    ngx_slab_pool_t    *pool = (ngx_slab_pool_t *) t->zone->shm.addr;
+    ngx_rbtree_key_t    key = ngx_crc32_short(addr, 16);
+    ngx_rbtree_node_t  *n = sh->tree.root;
+
+    now = ngx_time();
+
+    while (n != sh->tree.sentinel) {
+        if (key != n->key) {
+            n = (key < n->key) ? n->left : n->right;
+            continue;
+        }
+        c = (client_t *) n;
+        rc = ngx_memcmp(addr, c->addr, 16);
+        if (rc == 0) {
+            ngx_queue_remove(&c->queue);
+            ngx_queue_insert_head(&sh->lru, &c->queue);
+            return c;
+        }
+        n = (rc < 0) ? n->left : n->right;
+    }
+
+    if (!create) {
+        return NULL;
+    }
+
+    c = ngx_slab_alloc_locked(pool, sizeof(client_t));
+
+    if (c == NULL && !ngx_queue_empty(&sh->lru)) {
+        /* Make room: the oldest entry, preferring one that is not held. */
+        q = ngx_queue_last(&sh->lru);
+        for (i = 0; i < 16 && ngx_queue_prev(q) != ngx_queue_sentinel(&sh->lru); i++) {
+            if ((ngx_queue_data(q, client_t, queue))->held_until <= now) {
+                break;
+            }
+            q = ngx_queue_prev(q);
+        }
+        c = ngx_queue_data(q, client_t, queue);
+        ngx_queue_remove(q);
+        ngx_rbtree_delete(&sh->tree, &c->node);
+    }
+    if (c == NULL) {
+        return NULL;
+    }
+
+    ngx_memzero(c, sizeof(client_t));
+    c->node.key = key;
+    ngx_memcpy(c->addr, addr, 16);
+    c->window_start = now;
+    ngx_rbtree_insert(&sh->tree, &c->node);
+    ngx_queue_insert_head(&sh->lru, &c->queue);
+    return c;
+}
+
+
+static ngx_uint_t
+count_paths(client_t *c)
+{
+    ngx_uint_t  i, n = 0;
+
+    for (i = 0; i < PATH_WORDS; i++) {
+        n += __builtin_popcountll(c->paths[i]);
+    }
+    return n;
+}
+
+
+static void
+set_number(tf_tx *tx, const char *name, ngx_uint_t n)
+{
+    u_char  buf[NGX_INT_T_LEN];
+    tf_str  s;
+
+    s.data = buf;
+    s.len = ngx_sprintf(buf, "%ui", n) - buf;
+    tf_tx_set(tx, name, s);
+}
+
+
+/* Before the rules: is this client held, and what has it done lately? */
+static void
+tracker_check(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
+{
+    u_char            addr[16];
+    client_t         *c;
+    ngx_uint_t        paths = 0, errors = 0, hits = 0;
+    ngx_slab_pool_t  *pool;
+
+    if (conf->tracker == NULL || conf->tracker->zone == NULL || !client_addr(r, addr)) {
+        return;
+    }
+    pool = (ngx_slab_pool_t *) conf->tracker->zone->shm.addr;
+
+    ngx_shmtx_lock(&pool->mutex);
+    c = client_find(conf->tracker, addr, 0);
+    if (c != NULL) {
+        ctx->client_held = (c->held_until > ngx_time());
+        if (ngx_time() - c->window_start < conf->tracker->window) {
+            paths = count_paths(c);
+            errors = c->errors;
+            hits = c->hits;
+        }
+    }
+    ngx_shmtx_unlock(&pool->mutex);
+
+    set_number(ctx->tx, "client_held", ctx->client_held);
+    set_number(ctx->tx, "client_paths", paths);
+    set_number(ctx->tx, "client_errors", errors);
+    set_number(ctx->tx, "client_hits", hits);
+}
+
+
+/* A decoy was touched: hold the client before it gets an answer, so that its
+ * next request, perhaps in another worker, already meets the hold. */
+static void
+tracker_hold(ngx_http_request_t *r, loc_conf_t *conf)
+{
+    u_char            addr[16];
+    client_t         *c;
+    ngx_uint_t        newly = 0;
+    tracker_conf_t   *t = conf->tracker;
+    ngx_slab_pool_t  *pool;
+
+    if (t == NULL || t->zone == NULL || !client_addr(r, addr)) {
+        return;
+    }
+    pool = (ngx_slab_pool_t *) t->zone->shm.addr;
+
+    ngx_shmtx_lock(&pool->mutex);
+    c = client_find(t, addr, 1);
+    if (c != NULL && c->held_until <= ngx_time()) {
+        c->held_until = ngx_time() + t->hold;
+        newly = 1;
+    }
+    ngx_shmtx_unlock(&pool->mutex);
+
+    if (newly) {
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0, "tripfuse: client %s for %T s: decoy touched",
+                      conf->mode == MODE_ON ? "held" : "would be held", t->hold);
+    }
+}
+
+
+/*
+ * After the response. Two of
+ * three signals are needed: many different paths, many errors, several rule
+ * hits. A verified agent may crawl widely, so its path count does not add up.
+ * A hold always expires by itself.
+ */
+static void
+tracker_update(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx, ngx_uint_t hit)
+{
+    u_char            addr[16];
+    time_t            now = ngx_time();
+    client_t         *c;
+    ngx_uint_t        bit, signals, paths, status, newly = 0;
+    tracker_conf_t   *t = conf->tracker;
+    ngx_slab_pool_t  *pool;
+
+    /* A request refused because of a hold is not new evidence. */
+    if (t == NULL || t->zone == NULL || ctx->client_held || !client_addr(r, addr)) {
+        return;
+    }
+    pool = (ngx_slab_pool_t *) t->zone->shm.addr;
+    status = r->err_status ? r->err_status : r->headers_out.status;
+    bit = ngx_murmur_hash2(r->uri.data, r->uri.len) % (PATH_WORDS * 64);
+
+    ngx_shmtx_lock(&pool->mutex);
+    c = client_find(t, addr, 1);
+    if (c == NULL) {
+        ngx_shmtx_unlock(&pool->mutex);
+        return;
+    }
+    if (now - c->window_start >= t->window) {
+        c->window_start = now;
+        c->errors = c->hits = 0;
+        ngx_memzero(c->paths, sizeof(c->paths));
+    }
+    if (!ctx->verified) {
+        c->paths[bit / 64] |= (uint64_t) 1 << (bit % 64);
+    }
+    c->errors += (status >= 400);
+    c->hits += (hit != 0);
+    paths = count_paths(c);
+    signals = (paths >= t->paths) + (c->errors >= t->errors) + (c->hits >= t->hits);
+    if (signals >= 2 && c->held_until <= now) {
+        c->held_until = now + t->hold;
+        newly = 1;
+    }
+    signals = c->errors;
+    hit = c->hits;
+    ngx_shmtx_unlock(&pool->mutex);
+
+    if (newly) {
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                      "tripfuse: client %s for %T s: machine-like probing, %ui paths, %ui errors, %ui rule hits in %T s",
+                      conf->mode == MODE_ON ? "held" : "would be held", t->hold,
+                      paths, signals, hit, t->window);
+    }
+}
+
+
+static ngx_int_t
+init_zone(ngx_shm_zone_t *zone, void *old)
+{
+    tracker_sh_t     *sh;
+    ngx_slab_pool_t  *pool = (ngx_slab_pool_t *) zone->shm.addr;
+
+    if (old != NULL) {
+        zone->data = old;
+        return NGX_OK;
+    }
+    if (zone->shm.exists) {
+        zone->data = pool->data;
+        return NGX_OK;
+    }
+    sh = ngx_slab_alloc(pool, sizeof(tracker_sh_t));
+    if (sh == NULL) {
+        return NGX_ERROR;
+    }
+    ngx_rbtree_init(&sh->tree, &sh->sentinel, client_insert);
+    ngx_queue_init(&sh->lru);
+    pool->data = sh;
+    pool->log_nomem = 0;
+    zone->data = sh;
+    return NGX_OK;
+}
+
+
+/* --------------------------------------------------------------- request */
+
+static void
+ctx_cleanup(void *data)
+{
+    ctx_t  *ctx = data;
+
+    tf_tx_free(ctx->tx);
+    ctx->tx = NULL;
+}
+
+
+/* An internal redirect clears module contexts, but the request is the same
+ * one: find the transaction again through its cleanup handler. */
+static ctx_t *
+find_ctx(ngx_http_request_t *r)
+{
+    ctx_t               *ctx;
+    ngx_pool_cleanup_t  *cln;
+
+    ctx = ngx_http_get_module_ctx(r, ngx_http_tripfuse_module);
+    if (ctx == NULL && (r->internal || r->filter_finalize)) {
+        for (cln = r->pool->cleanup; cln; cln = cln->next) {
+            if (cln->handler == ctx_cleanup) {
+                ctx = cln->data;
+                ngx_http_set_ctx(r, ctx, ngx_http_tripfuse_module);
+                break;
+            }
+        }
+    }
+    return ctx;
+}
+
+
+static ngx_int_t
+engine_failed(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
+{
+    ngx_log_error(NGX_LOG_CRIT, r->connection->log, 0, "tripfuse: internal error, request %s",
+                  conf->fail_open ? "passed" : "refused");
+    if (conf->fail_open || conf->mode == MODE_DETECT) {
+        return NGX_DECLINED;
+    }
+    if (ctx) {
+        ctx->blocked = 1;
+    }
+    return NGX_HTTP_INTERNAL_SERVER_ERROR;
+}
+
+
+/* Status code to finish the request with. */
+static ngx_int_t
+enforce(ngx_http_request_t *r, ctx_t *ctx)
+{
+    tf_verdict        v;
+    ngx_table_elt_t  *h;
+
+    tf_tx_verdict(ctx->tx, 0, &v);
+    ctx->blocked = 1;
+    ctx->rule = v.rule;
+
+    if (v.action == 2) {
+        return NGX_HTTP_CLOSE;
+    }
+    if (v.action == 3) {
+        h = ngx_list_push(&r->headers_out.headers);
+        if (h == NULL) {
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        }
+        h->hash = 1;
+        h->next = NULL;
+        ngx_str_set(&h->key, "Location");
+        h->value.len = v.url.len;
+        h->value.data = ngx_pnalloc(r->pool, v.url.len);
+        if (h->value.data == NULL) {
+            h->hash = 0;
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        }
+        ngx_memcpy(h->value.data, v.url.data, v.url.len);
+        r->headers_out.location = h;
+    }
+    return v.status;
+}
+
+
+static ngx_int_t
+run_phase(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx, int phase)
+{
+    switch (tf_tx_phase(ctx->tx, phase)) {
+    case TF_OK:
+        return NGX_DECLINED;
+    case TF_STOP:
+        return enforce(r, ctx);
+    default:
+        return engine_failed(r, conf, ctx);
+    }
+}
+
+
+static void
+body_ready(ngx_http_request_t *r)
+{
+    ctx_t  *ctx = ngx_http_get_module_ctx(r, ngx_http_tripfuse_module);
+
+    r->main->count--;
+    ctx->body_read = 1;
+    if (ctx->waiting_body) {
+        ctx->waiting_body = 0;
+        r->write_event_handler = ngx_http_core_run_phases;
+        ngx_http_core_run_phases(r);
+    }
+}
+
+
+/* The body as one block, at most `limit` bytes of it. */
+static ngx_int_t
+collect_body(ngx_http_request_t *r, size_t limit, tf_str *out, int *overflow)
+{
+    off_t         total = 0;
+    size_t        n, want;
+    ssize_t       got;
+    u_char       *p;
+    ngx_buf_t    *b;
+    ngx_chain_t  *cl;
+
+    ngx_memzero(out, sizeof(*out));
+    *overflow = 0;
+    if (r->request_body == NULL || r->request_body->bufs == NULL) {
+        return NGX_OK;
+    }
+    for (cl = r->request_body->bufs; cl; cl = cl->next) {
+        total += ngx_buf_size(cl->buf);
+    }
+    if (total > (off_t) limit) {
+        *overflow = 1;
+        total = limit;
+    }
+    want = (size_t) total;
+    if (want == 0) {
+        return NGX_OK;
+    }
+
+    cl = r->request_body->bufs;
+    if (cl->next == NULL && ngx_buf_in_memory(cl->buf)) {
+        out->data = cl->buf->pos;
+        out->len = want;
+        return NGX_OK;
+    }
+
+    p = ngx_palloc(r->pool, want);
+    if (p == NULL) {
+        return NGX_ERROR;
+    }
+    out->data = p;
+    out->len = want;
+    for ( /* void */ ; cl && want; cl = cl->next) {
+        b = cl->buf;
+        n = ngx_min(want, (size_t) ngx_buf_size(b));
+        if (ngx_buf_in_memory(b)) {
+            ngx_memcpy(p, b->pos, n);
+        } else {
+            got = ngx_read_file(b->file, p, n, b->file_pos);
+            if (got != (ssize_t) n) {
+                return NGX_ERROR;
+            }
+        }
+        p += n;
+        want -= n;
+    }
+    return NGX_OK;
+}
+
+
+static ngx_uint_t
+post_quantum(ngx_str_t *g)
+{
+    /* nginx prints the group number when the TLS library has no name for it. */
+    return ngx_strlcasestrn(g->data, g->data + g->len, (u_char *) "mlkem", 5 - 1) != NULL
+           || (g->len == 6 && (ngx_strncasecmp(g->data, (u_char *) "0x11ec", 6) == 0
+                               || ngx_strncasecmp(g->data, (u_char *) "0x11eb", 6) == 0
+                               || ngx_strncasecmp(g->data, (u_char *) "0x11ed", 6) == 0));
+}
+
+
+static void
+read_tls_group(ngx_http_request_t *r, ctx_t *ctx)
+{
+    ngx_str_t                   g = ngx_null_string;
+    ngx_http_variable_value_t  *v;
+    static ngx_str_t            name = ngx_string("ssl_curve");
+    static ngx_uint_t           hash;
+
+    if (hash == 0) {
+        hash = ngx_hash_key(name.data, name.len);
+    }
+#if (NGX_HTTP_SSL)
+    if (r->connection->ssl) {
+        v = ngx_http_get_variable(r, &name, hash);
+        if (v && !v->not_found && v->valid && v->len) {
+            g.data = v->data;
+            g.len = v->len;
+            ctx->pqc = post_quantum(&g) ? 2 : 1;
+        }
+    }
+#else
+    (void) v;
+#endif
+    tf_tx_set(ctx->tx, "tls_group", str(g));
+    if (ctx->pqc) {
+        set_number(ctx->tx, "pqc", ctx->pqc - 1);
+    }
+}
+
+
+static ngx_int_t
+start(ngx_http_request_t *r, loc_conf_t *conf, ctx_t **out)
+{
+    u_char               id[NGX_INT64_LEN * 2 + 2], buf[256];
+    ctx_t               *ctx;
+    tf_str               s;
+    ngx_int_t            n;
+    ngx_str_t            scheme, host, *d;
+    ngx_uint_t           i;
+    ngx_list_part_t     *part;
+    ngx_table_elt_t     *h;
+    ngx_pool_cleanup_t  *cln;
+
+    ctx = ngx_pcalloc(r->pool, sizeof(ctx_t));
+    cln = ngx_pool_cleanup_add(r->pool, 0);
+    if (ctx == NULL || cln == NULL) {
+        return NGX_ERROR;
+    }
+    cln->handler = ctx_cleanup;
+    cln->data = ctx;
+    ctx->last = &ctx->held;
+    *out = ctx;
+    ngx_http_set_ctx(r, ctx, ngx_http_tripfuse_module);
+
+    ctx->tx = tf_tx_new(conf->rules, conf->mode == MODE_DETECT ? MODE_DETECT : conf->mode);
+    if (ctx->tx == NULL) {
+        return NGX_ERROR;
+    }
+
+    s.data = id;
+    s.len = ngx_sprintf(id, "%xL-%xA", (uint64_t) ngx_current_msec, r->connection->number) - id;
+    tf_tx_connection(ctx->tx, str(r->connection->addr_text), s);
+    tf_tx_request_line(ctx->tx, str(r->method_name), str(r->unparsed_uri), str(r->http_protocol),
+                       str(r->request_line));
+
+    part = &r->headers_in.headers.part;
+    h = part->elts;
+    for (i = 0; /* void */ ; i++) {
+        if (i >= part->nelts) {
+            if (part->next == NULL) {
+                break;
+            }
+            part = part->next;
+            h = part->elts;
+            i = 0;
+        }
+        tf_tx_request_header(ctx->tx, str(h[i].key), str(h[i].value));
+    }
+
+    /* HTTP/2 and HTTP/3 carry the host in :authority, not in a header. */
+    host = r->headers_in.host ? r->headers_in.host->value : r->headers_in.server;
+    if (r->headers_in.host == NULL && host.len) {
+        s.data = (u_char *) "Host";
+        s.len = 4;
+        tf_tx_request_header(ctx->tx, s, str(host));
+    }
+
+    read_tls_group(r, ctx);
+
+    if (conf->agents.len) {
+        ngx_str_set(&scheme, "http");
+#if (NGX_HTTP_SSL)
+        if (r->connection->ssl) {
+            ngx_str_set(&scheme, "https");
+        }
+#endif
+        n = tf_tx_agent(ctx->tx, str(scheme), str(host), ngx_time());
+        ctx->verified = (n == 1);
+        if (n == 1 || n == 2) {
+            n = tf_tx_get(ctx->tx, "agent_id", buf, sizeof(buf));
+            if (n > 0) {
+                ctx->agent.data = ngx_pnalloc(r->pool, n);
+                if (ctx->agent.data) {
+                    ngx_memcpy(ctx->agent.data, buf, n);
+                    ctx->agent.len = n;
+                }
+            }
+        }
+    }
+
+    tracker_check(r, conf, ctx);
+
+    if (conf->decoys) {
+        d = conf->decoys->elts;
+        for (i = 0; i < conf->decoys->nelts; i++) {
+            if (d[i].len == r->uri.len && ngx_strncmp(d[i].data, r->uri.data, d[i].len) == 0) {
+                ctx->decoy = 1;
+                break;
+            }
+        }
+    }
+    set_number(ctx->tx, "decoy", ctx->decoy);
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+access_handler(ngx_http_request_t *r)
+{
+    int          overflow, partial;
+    ctx_t       *ctx;
+    size_t       limit;
+    tf_str       body;
+    ngx_int_t    rc;
+    loc_conf_t  *conf;
+
+    conf = ngx_http_get_module_loc_conf(r, ngx_http_tripfuse_module);
+    if (conf->mode == MODE_OFF || conf->rules == NULL || r != r->main) {
+        return NGX_DECLINED;
+    }
+
+    ctx = find_ctx(r);
+
+    if (ctx == NULL) {
+        if (start(r, conf, &ctx) != NGX_OK) {
+            return engine_failed(r, conf, ctx);
+        }
+        if (ctx->decoy && !ctx->client_held) {
+            tracker_hold(r, conf);
+        }
+        if (conf->mode == MODE_ON) {
+            if (ctx->client_held) {
+                ctx->blocked = 1;
+                return NGX_HTTP_FORBIDDEN;
+            }
+            if (ctx->decoy) {
+                ctx->blocked = 1;     /* looks like an ordinary miss */
+                return NGX_HTTP_NOT_FOUND;
+            }
+            if (conf->pqc == PQC_REQUIRE && ctx->pqc != 2) {
+                ctx->blocked = 1;
+                ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                              "tripfuse: refused, key exchange is not post-quantum");
+                return NGX_HTTP_FORBIDDEN;
+            }
+        }
+        rc = run_phase(r, conf, ctx, 1);
+        if (rc != NGX_DECLINED) {
+            return rc;
+        }
+    }
+
+    if (ctx->request_done || ctx->blocked) {
+        return NGX_DECLINED;
+    }
+
+    if (!ctx->body_read && tf_tx_body_access(ctx->tx) == 1
+        && (r->headers_in.content_length_n > 0 || r->headers_in.chunked))
+    {
+        if (ctx->waiting_body) {
+            return NGX_DONE;
+        }
+        r->request_body_in_persistent_file = 0;
+        rc = ngx_http_read_client_request_body(r, body_ready);
+        if (rc == NGX_ERROR || rc >= NGX_HTTP_SPECIAL_RESPONSE) {
+            return rc;
+        }
+        if (!ctx->body_read) {
+            ctx->waiting_body = 1;
+            return NGX_DONE;
+        }
+    }
+
+    ctx->request_done = 1;
+    limit = tf_rules_body_limit(conf->rules, &partial);
+    if (ctx->body_read) {
+        if (collect_body(r, limit, &body, &overflow) != NGX_OK) {
+            return engine_failed(r, conf, ctx);
+        }
+        if (overflow && !partial && tf_tx_blocking(ctx->tx) == 1) {
+            ctx->blocked = 1;
+            ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
+                          "tripfuse: request body is over SecRequestBodyLimit");
+            return NGX_HTTP_REQUEST_ENTITY_TOO_LARGE;
+        }
+    } else {
+        ngx_memzero(&body, sizeof(body));
+        overflow = 0;
+    }
+    tf_tx_request_body(ctx->tx, body, overflow);
+    return run_phase(r, conf, ctx, 2);
+}
+
+
+/* -------------------------------------------------------------- response */
+
+static void
+add_response_header(ctx_t *ctx, const char *name, ngx_str_t value)
+{
+    tf_str  n;
+
+    n.data = (const u_char *) name;
+    n.len = ngx_strlen(name);
+    if (value.len) {
+        tf_tx_response_header(ctx->tx, n, str(value));
+    }
+}
+
+
+static ngx_int_t
+refuse_response(ngx_http_request_t *r, ngx_int_t status)
+{
+    if (status == NGX_HTTP_CLOSE) {
+        r->keepalive = 0;
+        return NGX_ERROR;
+    }
+    return ngx_http_filter_finalize_request(r, &ngx_http_tripfuse_module, status);
+}
+
+
+static ngx_int_t
+header_filter(ngx_http_request_t *r)
+{
+    ctx_t            *ctx;
+    ngx_int_t         rc;
+    ngx_uint_t        i;
+    loc_conf_t       *conf;
+    ngx_list_part_t  *part;
+    ngx_table_elt_t  *h;
+
+    if (r != r->main) {
+        return next_header_filter(r);
+    }
+    conf = ngx_http_get_module_loc_conf(r, ngx_http_tripfuse_module);
+    ctx = find_ctx(r);
+    if (ctx == NULL || ctx->tx == NULL || ctx->blocked || ctx->headers_seen || conf->rules == NULL) {
+        return next_header_filter(r);
+    }
+    ctx->headers_seen = 1;
+
+    tf_tx_response_status(ctx->tx, (int) r->headers_out.status, str(r->http_protocol));
+    add_response_header(ctx, "Content-Type", r->headers_out.content_type);
+    part = &r->headers_out.headers.part;
+    h = part->elts;
+    for (i = 0; /* void */ ; i++) {
+        if (i >= part->nelts) {
+            if (part->next == NULL) {
+                break;
+            }
+            part = part->next;
+            h = part->elts;
+            i = 0;
+        }
+        if (h[i].hash) {
+            tf_tx_response_header(ctx->tx, str(h[i].key), str(h[i].value));
+        }
+    }
+
+    rc = run_phase(r, conf, ctx, 3);
+    if (rc != NGX_DECLINED) {
+        return refuse_response(r, rc);
+    }
+
+    /* A compressed body from the application cannot be read here. */
+    if (r->header_only || r->method == NGX_HTTP_HEAD
+        || r->headers_out.status == NGX_HTTP_NO_CONTENT
+        || r->headers_out.status == NGX_HTTP_NOT_MODIFIED
+        || (r->headers_out.content_encoding && r->headers_out.content_encoding->value.len)
+        || tf_tx_wants_response_body(ctx->tx) != 1)
+    {
+        return next_header_filter(r);
+    }
+
+    /* Hold the header back until the body has been checked. */
+    ctx->holding = 1;
+    r->main_filter_need_in_memory = 1;
+    r->filter_need_in_memory = 1;
+    r->allow_ranges = 0;
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+hold_body(ngx_http_request_t *r, ctx_t *ctx, ngx_chain_t *in, ngx_uint_t *last)
+{
+    size_t        n;
+    ngx_buf_t    *b;
+    ngx_chain_t  *cl;
+
+    for ( /* void */ ; in; in = in->next) {
+        n = ngx_buf_in_memory(in->buf) ? (size_t) (in->buf->last - in->buf->pos) : 0;
+        /* last_in_chain alone does not end the response of a main request. */
+        if (in->buf->last_buf) {
+            *last = 1;
+        }
+        if (n == 0 && !in->buf->last_buf && !in->buf->last_in_chain) {
+            in->buf->pos = in->buf->last;
+            in->buf->file_pos = in->buf->file_last;
+            continue;
+        }
+        cl = ngx_alloc_chain_link(r->pool);
+        b = ngx_calloc_buf(r->pool);
+        if (cl == NULL || b == NULL) {
+            return NGX_ERROR;
+        }
+        if (n) {
+            b->start = ngx_pnalloc(r->pool, n);
+            if (b->start == NULL) {
+                return NGX_ERROR;
+            }
+            b->pos = b->start;
+            b->last = ngx_cpymem(b->start, in->buf->pos, n);
+            b->end = b->last;
+            b->temporary = 1;
+        }
+        b->last_buf = in->buf->last_buf;
+        b->last_in_chain = in->buf->last_in_chain;
+        in->buf->pos = in->buf->last;
+        in->buf->file_pos = in->buf->file_last;
+
+        cl->buf = b;
+        cl->next = NULL;
+        *ctx->last = cl;
+        ctx->last = &cl->next;
+        ctx->held_size += n;
+    }
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+body_filter(ngx_http_request_t *r, ngx_chain_t *in)
+{
+    int           reject;
+    ctx_t        *ctx;
+    size_t        limit, n;
+    u_char       *p;
+    tf_str        body;
+    ngx_int_t     rc;
+    ngx_uint_t    last = 0;
+    loc_conf_t   *conf;
+    ngx_chain_t  *cl;
+
+    ctx = (r == r->main) ? ngx_http_get_module_ctx(r, ngx_http_tripfuse_module) : NULL;
+    if (ctx == NULL || !ctx->holding) {
+        return next_body_filter(r, in);
+    }
+    conf = ngx_http_get_module_loc_conf(r, ngx_http_tripfuse_module);
+
+    if (hold_body(r, ctx, in, &last) != NGX_OK) {
+        return NGX_ERROR;
+    }
+    limit = tf_rules_response_limit(conf->rules, &reject);
+    if (!last && ctx->held_size <= limit) {
+        return NGX_OK;
+    }
+    ctx->holding = 0;
+
+    body.len = ngx_min(ctx->held_size, limit);
+    p = ngx_palloc(r->pool, body.len + 1);
+    if (p == NULL) {
+        return NGX_ERROR;
+    }
+    body.data = p;
+    for (n = body.len, cl = ctx->held; cl && n; cl = cl->next) {
+        size_t  k = ngx_min(n, (size_t) (cl->buf->last - cl->buf->pos));
+        p = ngx_cpymem(p, cl->buf->pos, k);
+        n -= k;
+    }
+
+    if (ctx->held_size > limit && reject && tf_tx_blocking(ctx->tx) == 1) {
+        ctx->blocked = 1;
+        return refuse_response(r, NGX_HTTP_INTERNAL_SERVER_ERROR);
+    }
+    tf_tx_response_body(ctx->tx, body, ctx->held_size > limit);
+    rc = run_phase(r, conf, ctx, 4);
+    if (rc != NGX_DECLINED) {
+        return refuse_response(r, rc);
+    }
+
+    rc = next_header_filter(r);
+    if (rc == NGX_ERROR || rc > NGX_OK || r->header_only) {
+        return rc;
+    }
+    cl = ctx->held;
+    ctx->held = NULL;
+    return next_body_filter(r, cl);
+}
+
+
+/* ------------------------------------------------------------------- log */
+
+static ngx_int_t
+log_handler(ngx_http_request_t *r)
+{
+    ctx_t       *ctx;
+    size_t       i, n;
+    u_char       line[1400];
+    ngx_uint_t   hits = 0;
+    loc_conf_t  *conf;
+    tf_verdict   v;
+
+    conf = ngx_http_get_module_loc_conf(r, ngx_http_tripfuse_module);
+    ctx = find_ctx(r);
+    if (ctx == NULL || ctx->tx == NULL || conf->rules == NULL) {
+        return NGX_OK;
+    }
+    if (!ctx->headers_seen) {
+        tf_tx_response_status(ctx->tx, (int) (r->err_status ? r->err_status : r->headers_out.status),
+                              str(r->http_protocol));
+    }
+    (void) tf_tx_phase(ctx->tx, 5);
+
+    for (i = 0; (n = tf_tx_log(ctx->tx, i, line, sizeof(line))) > 0; i++) {
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0, "tripfuse: %*s", n, line);
+    }
+
+    /* What counts against a client is a request the policy would refuse. */
+    tf_tx_verdict(ctx->tx, 0, &v);
+    hits = (v.action != 0);
+    if (!hits) {
+        tf_tx_verdict(ctx->tx, 1, &v);
+        hits = (v.action != 0);
+    }
+    if (hits) {
+        ctx->rule = v.rule;
+    }
+    if (conf->pqc == PQC_LOG && ctx->pqc == 1) {
+        ngx_log_error(NGX_LOG_INFO, r->connection->log, 0, "tripfuse: key exchange is not post-quantum");
+    }
+    tracker_update(r, conf, ctx, hits);
+    return NGX_OK;
+}
+
+
+/* ------------------------------------------------------------- variables */
+
+enum { VAR_ACTION, VAR_RULE, VAR_SCORE, VAR_AGENT, VAR_PQC };
+
+static ngx_int_t
+variable(ngx_http_request_t *r, ngx_http_variable_value_t *v, uintptr_t data)
+{
+    int         n;
+    ctx_t      *ctx = find_ctx(r);
+    u_char     *p;
+    ngx_str_t   s = ngx_null_string;
+    tf_verdict  w;
+
+    if (ctx == NULL || ctx->tx == NULL) {
+        v->not_found = 1;
+        return NGX_OK;
+    }
+    switch (data) {
+    case VAR_ACTION:
+        tf_tx_verdict(ctx->tx, 1, &w);
+        if (ctx->blocked) {
+            ngx_str_set(&s, "blocked");
+        } else if (w.action) {
+            ngx_str_set(&s, "detected");
+        } else {
+            ngx_str_set(&s, "passed");
+        }
+        break;
+    case VAR_RULE:
+        tf_tx_verdict(ctx->tx, ctx->blocked ? 0 : 1, &w);
+        if (w.action) {
+            p = ngx_pnalloc(r->pool, NGX_INT32_LEN);
+            if (p == NULL) {
+                return NGX_ERROR;
+            }
+            s.data = p;
+            s.len = ngx_sprintf(p, "%uD", w.rule) - p;
+        }
+        break;
+    case VAR_SCORE:
+        p = ngx_pnalloc(r->pool, 32);
+        if (p == NULL) {
+            return NGX_ERROR;
+        }
+        n = tf_tx_get(ctx->tx, "blocking_inbound_anomaly_score", p, 32);
+        s.data = p;
+        s.len = (n > 0) ? n : 0;
+        break;
+    case VAR_AGENT:
+        if (ctx->verified) {
+            s = ctx->agent;
+        } else if (ctx->agent.len) {
+            ngx_str_set(&s, "invalid");
+        }
+        break;
+    case VAR_PQC:
+        if (ctx->pqc) {
+            s.data = (u_char *) (ctx->pqc == 2 ? "1" : "0");
+            s.len = 1;
+        }
+        break;
+    }
+    if (s.len == 0) {
+        v->not_found = 1;
+        return NGX_OK;
+    }
+    v->data = s.data;
+    v->len = s.len;
+    v->valid = 1;
+    v->no_cacheable = 1;
+    v->not_found = 0;
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+add_variables(ngx_conf_t *cf)
+{
+    ngx_uint_t                 i;
+    ngx_http_variable_t       *var;
+    static struct { ngx_str_t name; uintptr_t id; }  vars[] = {
+        { ngx_string("tripfuse_action"), VAR_ACTION },
+        { ngx_string("tripfuse_rule"), VAR_RULE },
+        { ngx_string("tripfuse_score"), VAR_SCORE },
+        { ngx_string("tripfuse_agent"), VAR_AGENT },
+        { ngx_string("tripfuse_pqc"), VAR_PQC },
+    };
+
+    for (i = 0; i < sizeof(vars) / sizeof(vars[0]); i++) {
+        var = ngx_http_add_variable(cf, &vars[i].name, NGX_HTTP_VAR_NOCACHEABLE);
+        if (var == NULL) {
+            return NGX_ERROR;
+        }
+        var->get_handler = variable;
+        var->data = vars[i].id;
+    }
+    return NGX_OK;
+}
+
+
+/* --------------------------------------------------------- configuration */
+
+static void *
+create_conf(ngx_conf_t *cf)
+{
+    loc_conf_t  *c = ngx_pcalloc(cf->pool, sizeof(loc_conf_t));
+
+    if (c == NULL) {
+        return NULL;
+    }
+    c->mode = NGX_CONF_UNSET_UINT;
+    c->pqc = NGX_CONF_UNSET_UINT;
+    c->fail_open = NGX_CONF_UNSET;
+    c->decoys = NGX_CONF_UNSET_PTR;
+    c->tracker = NGX_CONF_UNSET_PTR;
+    return c;
+}
+
+
+static void
+rules_cleanup(void *data)
+{
+    tf_rules_free(data);
+}
+
+
+static char *
+compile(ngx_conf_t *cf, loc_conf_t *c)
+{
+    int                  rc;
+    char                 err[1024];
+    size_t               i;
+    source_t            *s;
+    ngx_pool_cleanup_t  *cln;
+
+    if (c->rules || c->sources == NULL) {
+        return NGX_CONF_OK;
+    }
+    cln = ngx_pool_cleanup_add(cf->pool, 0);
+    c->rules = tf_rules_new();
+    if (cln == NULL || c->rules == NULL) {
+        return NGX_CONF_ERROR;
+    }
+    cln->handler = rules_cleanup;
+    cln->data = c->rules;
+
+    s = c->sources->elts;
+    rc = TF_OK;
+    for (i = 0; i < c->sources->nelts && rc == TF_OK; i++) {
+        rc = s[i].is_file ? tf_rules_add_file(c->rules, (char *) s[i].value.data, err, sizeof(err))
+                          : tf_rules_add_text(c->rules, str(s[i].value), err, sizeof(err));
+    }
+    if (rc == TF_OK && c->agents.len) {
+        rc = tf_rules_agents(c->rules, (char *) c->agents.data, err, sizeof(err));
+    }
+    if (rc == TF_OK) {
+        rc = tf_rules_finish(c->rules, err, sizeof(err));
+    }
+    if (rc != TF_OK) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0, "tripfuse: %s", err);
+        return NGX_CONF_ERROR;
+    }
+    for (i = 0; tf_rules_warning(c->rules, i, err, sizeof(err)); i++) {
+        ngx_conf_log_error(NGX_LOG_WARN, cf, 0, "tripfuse: %s", err);
+    }
+    ngx_conf_log_error(NGX_LOG_NOTICE, cf, 0, "tripfuse: %uz rules loaded", tf_rules_count(c->rules));
+    return NGX_CONF_OK;
+}
+
+
+static char *
+merge_conf(ngx_conf_t *cf, void *parent, void *child)
+{
+    source_t     *s;
+    loc_conf_t   *prev = parent;
+    loc_conf_t   *conf = child;
+    ngx_uint_t    own_agents = conf->agents.len;
+    ngx_array_t  *all;
+
+    ngx_conf_merge_uint_value(conf->mode, prev->mode, MODE_OFF);
+    ngx_conf_merge_uint_value(conf->pqc, prev->pqc, PQC_OFF);
+    ngx_conf_merge_value(conf->fail_open, prev->fail_open, 0);
+    ngx_conf_merge_ptr_value(conf->decoys, prev->decoys, NULL);
+    ngx_conf_merge_ptr_value(conf->tracker, prev->tracker, NULL);
+    ngx_conf_merge_str_value(conf->agents, prev->agents, "");
+
+    if (conf->sources == NULL && !own_agents) {
+        /* Same rules as the enclosing block: share the compiled set. */
+        if (compile(cf, prev) != NGX_CONF_OK) {
+            return NGX_CONF_ERROR;
+        }
+        conf->sources = prev->sources;
+        conf->rules = prev->rules;
+
+    } else if (conf->sources == NULL) {
+        conf->sources = prev->sources;
+
+    } else if (prev->sources) {
+        /* Rules add up: the enclosing block's first, then this block's. */
+        all = ngx_array_create(cf->pool, prev->sources->nelts + conf->sources->nelts, sizeof(source_t));
+        if (all == NULL) {
+            return NGX_CONF_ERROR;
+        }
+        s = ngx_array_push_n(all, prev->sources->nelts);
+        ngx_memcpy(s, prev->sources->elts, prev->sources->nelts * sizeof(source_t));
+        s = ngx_array_push_n(all, conf->sources->nelts);
+        ngx_memcpy(s, conf->sources->elts, conf->sources->nelts * sizeof(source_t));
+        conf->sources = all;
+    }
+
+    if (conf->mode != MODE_OFF && conf->sources == NULL) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0, "tripfuse is enabled but no rules are given");
+        return NGX_CONF_ERROR;
+    }
+    return compile(cf, conf);
+}
+
+
+static char *
+set_source(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    source_t    *s;
+    ngx_str_t   *value = cf->args->elts;
+    loc_conf_t  *c = conf;
+
+    if (c->sources == NULL) {
+        c->sources = ngx_array_create(cf->pool, 2, sizeof(source_t));
+        if (c->sources == NULL) {
+            return NGX_CONF_ERROR;
+        }
+    }
+    s = ngx_array_push(c->sources);
+    if (s == NULL) {
+        return NGX_CONF_ERROR;
+    }
+    s->is_file = (cmd->post != NULL);
+    s->value = value[1];
+    if (s->is_file && ngx_conf_full_name(cf->cycle, &s->value, 1) != NGX_OK) {
+        return NGX_CONF_ERROR;
+    }
+    return NGX_CONF_OK;
+}
+
+
+static char *
+set_agents(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_str_t   *value = cf->args->elts;
+    loc_conf_t  *c = conf;
+
+    if (c->agents.len) {
+        return "is duplicate";
+    }
+    c->agents = value[1];
+    return ngx_conf_full_name(cf->cycle, &c->agents, 1) == NGX_OK ? NGX_CONF_OK : NGX_CONF_ERROR;
+}
+
+
+static char *
+set_decoy(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_str_t   *value = cf->args->elts, *d;
+    ngx_uint_t   i;
+    loc_conf_t  *c = conf;
+
+    if (c->decoys == NGX_CONF_UNSET_PTR) {
+        c->decoys = ngx_array_create(cf->pool, 4, sizeof(ngx_str_t));
+        if (c->decoys == NULL) {
+            return NGX_CONF_ERROR;
+        }
+    }
+    for (i = 1; i < cf->args->nelts; i++) {
+        if (value[i].len < 2 || value[i].data[0] != '/') {
+            return "needs paths that start with /";
+        }
+        d = ngx_array_push(c->decoys);
+        if (d == NULL) {
+            return NGX_CONF_ERROR;
+        }
+        *d = value[i];
+    }
+    return NGX_CONF_OK;
+}
+
+
+static char *
+set_zone(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    u_char          *p;
+    ssize_t          size;
+    ngx_str_t       *value = cf->args->elts, name, s;
+    ngx_shm_zone_t  *zone;
+
+    p = (u_char *) ngx_strchr(value[1].data, ':');
+    if (p == NULL) {
+        return "needs name:size";
+    }
+    name.data = value[1].data;
+    name.len = p - name.data;
+    s.data = p + 1;
+    s.len = value[1].data + value[1].len - s.data;
+    size = ngx_parse_size(&s);
+    if (size < (ssize_t) (8 * ngx_pagesize)) {
+        return "has an invalid or too small size";
+    }
+    zone = ngx_shared_memory_add(cf, &name, size, &ngx_http_tripfuse_module);
+    if (zone == NULL) {
+        return NGX_CONF_ERROR;
+    }
+    if (zone->init) {
+        return "is duplicate";
+    }
+    zone->init = init_zone;
+    zone->data = NULL;
+    return NGX_CONF_OK;
+}
+
+
+static char *
+set_tracker(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_int_t        n;
+    ngx_str_t       *value = cf->args->elts, s;
+    ngx_uint_t       i;
+    loc_conf_t      *c = conf;
+    tracker_conf_t  *t;
+
+    if (c->tracker != NGX_CONF_UNSET_PTR) {
+        return "is duplicate";
+    }
+    if (cf->args->nelts == 2 && ngx_strcmp(value[1].data, "off") == 0) {
+        c->tracker = NULL;
+        return NGX_CONF_OK;
+    }
+    t = ngx_pcalloc(cf->pool, sizeof(tracker_conf_t));
+    if (t == NULL) {
+        return NGX_CONF_ERROR;
+    }
+    t->paths = 60;
+    t->errors = 30;
+    t->hits = 5;
+    t->window = 60;
+    t->hold = 600;
+
+    for (i = 1; i < cf->args->nelts; i++) {
+        s = value[i];
+#define OPTION(text)  (s.len > sizeof(text) - 1 && ngx_strncmp(s.data, text, sizeof(text) - 1) == 0 \
+                       && (s.data += sizeof(text) - 1, s.len -= sizeof(text) - 1, 1))
+        if (OPTION("zone=")) {
+            t->zone = ngx_shared_memory_add(cf, &s, 0, &ngx_http_tripfuse_module);
+            if (t->zone == NULL) {
+                return NGX_CONF_ERROR;
+            }
+            continue;
+        }
+        if (OPTION("window=")) {
+            t->window = ngx_parse_time(&s, 1);
+            if (t->window <= 0) {
+                return "has an invalid window";
+            }
+            continue;
+        }
+        if (OPTION("hold=")) {
+            t->hold = ngx_parse_time(&s, 1);
+            if (t->hold <= 0 || t->hold > 86400) {
+                return "has an invalid hold (1s to 24h)";
+            }
+            continue;
+        }
+        if (OPTION("paths=")) {
+            n = ngx_atoi(s.data, s.len);
+            if (n < 2 || n > 200) {
+                return "has an invalid paths value (2 to 200)";
+            }
+            t->paths = n;
+            continue;
+        }
+        if (OPTION("errors=")) {
+            n = ngx_atoi(s.data, s.len);
+            if (n < 1) {
+                return "has an invalid errors value";
+            }
+            t->errors = n;
+            continue;
+        }
+        if (OPTION("hits=")) {
+            n = ngx_atoi(s.data, s.len);
+            if (n < 1) {
+                return "has an invalid hits value";
+            }
+            t->hits = n;
+            continue;
+        }
+        return "has an unknown parameter";
+    }
+    if (t->zone == NULL) {
+        return "needs zone=name";
+    }
+    c->tracker = t;
+    return NGX_CONF_OK;
+}
+
+
+static ngx_int_t
+init(ngx_conf_t *cf)
+{
+    ngx_http_handler_pt        *h;
+    ngx_http_core_main_conf_t  *cmcf;
+
+    cmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_core_module);
+
+    h = ngx_array_push(&cmcf->phases[NGX_HTTP_ACCESS_PHASE].handlers);
+    if (h == NULL) {
+        return NGX_ERROR;
+    }
+    *h = access_handler;
+
+    h = ngx_array_push(&cmcf->phases[NGX_HTTP_LOG_PHASE].handlers);
+    if (h == NULL) {
+        return NGX_ERROR;
+    }
+    *h = log_handler;
+
+    next_header_filter = ngx_http_top_header_filter;
+    ngx_http_top_header_filter = header_filter;
+    next_body_filter = ngx_http_top_body_filter;
+    ngx_http_top_body_filter = body_filter;
+    return NGX_OK;
+}

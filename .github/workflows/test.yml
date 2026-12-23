@@ -1,16 +1,52 @@
 name: test
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
 permissions:
   contents: read
+env:
+  CRS: v4.32.0
+  NAXSI: 82c8e732527818fc8a3d9e460a6d75e931782671
 jobs:
-  test:
+  controller:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        python: ["3.11", "3.13"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python }}
-      - run: PYTHONPATH=src python -m unittest discover -s tests -v
+          python-version: "3.13"
+      - run: PYTHONPATH=src python -m unittest discover -s tests
+        working-directory: controller
+
+  waf:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        nginx: [release-1.30.9, release-1.31.11]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch nginx, CRS and NAXSI
+        run: |
+          git clone -q --depth 1 -b ${{ matrix.nginx }} https://github.com/nginx/nginx /tmp/nginx
+          git clone -q --depth 1 -b $CRS https://github.com/coreruleset/coreruleset /tmp/crs
+          git clone -q https://github.com/wargio/naxsi /tmp/naxsi
+          git -C /tmp/naxsi checkout -q $NAXSI
+          git -C /tmp/naxsi submodule update -q --init
+          sudo apt-get install -qq libpcre2-dev zlib1g-dev libssl-dev python3-yaml
+      - name: Engine
+        run: |
+          cargo clippy --release --all-targets -- -D warnings
+          CRS_DIR=/tmp/crs ROUNDS=3 cargo test --release
+          cargo build --release
+        working-directory: engine
+      - name: nginx with the module
+        run: |
+          auto/configure --prefix=/tmp/ngx --with-compat --with-http_ssl_module --with-http_v2_module --with-http_realip_module \
+            --add-dynamic-module=$GITHUB_WORKSPACE/nginx --add-dynamic-module=/tmp/naxsi/naxsi_src
+          make -j4 && make install
+        working-directory: /tmp/nginx
+      - run: NGINX_PREFIX=/tmp/ngx python3 -m unittest -v tests/nginx/test_module.py
+      - run: python3 tests/crs/run.py --nginx /tmp/ngx --crs /tmp/crs --expected tests/crs/known-failures.txt
+      - run: python3 tests/crs/compare_naxsi.py --nginx /tmp/ngx --naxsi /tmp/naxsi --crs /tmp/crs --max-different 7
