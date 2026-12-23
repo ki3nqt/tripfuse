@@ -1,0 +1,16 @@
+[package]
+name = "libinjectionrs"
+version = "0.1.1"
+edition = "2021"
+license = "BSD-3-Clause"
+description = "Rust port of libinjection by William Saar, with bounded work per byte. See README.md"
+repository = "https://github.com/saarw/libinjectionrs"
+publish = false
+
+[features]
+default = ["std", "smallvec"]
+std = []
+smallvec = ["dep:smallvec"]
+
+[dependencies]
+smallvec = { version = "1.13", optional = true }
