@@ -71,6 +71,9 @@ typedef struct {
     ngx_str_t     agent;
     uint32_t      rule;
     uint32_t      earlier;       /* rule that matched before an internal redirect */
+    loc_conf_t   *conf;          /* of the last location that inspected */
+    ngx_str_t     uri;           /* last one compared with the decoys */
+    ngx_str_t     redirect;      /* Location of a refusal, until it is sent */
     tf_rules     *rules;         /* what this transaction was started with */
     ngx_uint_t    mode;
     unsigned      request_done:1;
@@ -183,13 +186,16 @@ client_insert(ngx_rbtree_node_t *temp, ngx_rbtree_node_t *node, ngx_rbtree_node_
 }
 
 
-/* IPv4 address, or the /64 of an IPv6 address: one client owns all of it. */
+/* IPv4 address, or the /64 of an IPv6 address: one client owns all of it.
+ * Locations in detection mode keep their own books, in byte 8, which is zero
+ * in both kinds of address. So a trial can never hold a client for real. */
 static ngx_uint_t
-client_addr(ngx_http_request_t *r, u_char *addr)
+client_addr(ngx_http_request_t *r, loc_conf_t *conf, u_char *addr)
 {
     struct sockaddr  *sa = r->connection->sockaddr;
 
     ngx_memzero(addr, 16);
+    addr[8] = (conf->mode == MODE_DETECT);
     if (sa->sa_family == AF_INET) {
         addr[10] = addr[11] = 0xff;
         ngx_memcpy(addr + 12, &((struct sockaddr_in *) sa)->sin_addr, 4);
@@ -198,7 +204,11 @@ client_addr(ngx_http_request_t *r, u_char *addr)
 #if (NGX_HAVE_INET6)
     if (sa->sa_family == AF_INET6) {
         struct in6_addr  *a = &((struct sockaddr_in6 *) sa)->sin6_addr;
-        ngx_memcpy(addr, a, IN6_IS_ADDR_V4MAPPED(a) ? 16 : 8);
+        if (IN6_IS_ADDR_V4MAPPED(a)) {
+            ngx_memcpy(addr + 10, (u_char *) a + 10, 6);
+        } else {
+            ngx_memcpy(addr, a, 8);
+        }
         return 1;
     }
 #endif
@@ -244,10 +254,12 @@ client_find(tracker_conf_t *t, u_char *addr, ngx_uint_t create)
     c = ngx_slab_alloc_locked(pool, sizeof(client_t));
 
     if (c == NULL && !ngx_queue_empty(&sh->lru)) {
-        /* Make room: the oldest entry, preferring one that is not held. */
+        /* Make room: the oldest entry, preferring one that is not held. A
+         * hold in detection mode has no effect and may go. */
         q = ngx_queue_last(&sh->lru);
         for (i = 0; i < 16 && ngx_queue_prev(q) != ngx_queue_sentinel(&sh->lru); i++) {
-            if ((ngx_queue_data(q, client_t, queue))->held_until <= now) {
+            c = ngx_queue_data(q, client_t, queue);
+            if (c->held_until <= now || c->addr[8]) {
                 break;
             }
             q = ngx_queue_prev(q);
@@ -303,7 +315,7 @@ tracker_check(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
     ngx_uint_t        paths = 0, errors = 0, hits = 0;
     ngx_slab_pool_t  *pool;
 
-    if (conf->tracker == NULL || conf->tracker->zone == NULL || !client_addr(r, addr)) {
+    if (conf->tracker == NULL || conf->tracker->zone == NULL || !client_addr(r, conf, addr)) {
         return;
     }
     pool = (ngx_slab_pool_t *) conf->tracker->zone->shm.addr;
@@ -338,7 +350,7 @@ tracker_hold(ngx_http_request_t *r, loc_conf_t *conf)
     tracker_conf_t   *t = conf->tracker;
     ngx_slab_pool_t  *pool;
 
-    if (t == NULL || t->zone == NULL || !client_addr(r, addr)) {
+    if (t == NULL || t->zone == NULL || !client_addr(r, conf, addr)) {
         return;
     }
     pool = (ngx_slab_pool_t *) t->zone->shm.addr;
@@ -370,17 +382,20 @@ tracker_update(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx, ngx_uint_t h
     u_char            addr[16];
     time_t            now = ngx_time();
     client_t         *c;
+    ngx_str_t         path = r->unparsed_uri;
     ngx_uint_t        bit, signals, paths, status, newly = 0;
     tracker_conf_t   *t = conf->tracker;
     ngx_slab_pool_t  *pool;
 
     /* A request refused because of a hold is not new evidence. */
-    if (t == NULL || t->zone == NULL || ctx->client_held || !client_addr(r, addr)) {
+    if (t == NULL || t->zone == NULL || ctx->client_held || !client_addr(r, conf, addr)) {
         return;
     }
     pool = (ngx_slab_pool_t *) t->zone->shm.addr;
     status = r->err_status ? r->err_status : r->headers_out.status;
-    bit = ngx_murmur_hash2(r->uri.data, r->uri.len) % (PATH_WORDS * 64);
+    /* What the client asked for: r->uri may be that of an error page by now. */
+    for (bit = 0; bit < path.len && path.data[bit] != '?'; bit++) { /* void */ }
+    bit = ngx_murmur_hash2(path.data, bit) % (PATH_WORDS * 64);
 
     ngx_shmtx_lock(&pool->mutex);
     c = client_find(t, addr, 1);
@@ -497,8 +512,7 @@ engine_failed(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
 static ngx_int_t
 enforce(ngx_http_request_t *r, ctx_t *ctx)
 {
-    tf_verdict        v;
-    ngx_table_elt_t  *h;
+    tf_verdict  v;
 
     tf_tx_verdict(ctx->tx, 0, &v);
     ctx->blocked = 1;
@@ -508,21 +522,14 @@ enforce(ngx_http_request_t *r, ctx_t *ctx)
         return NGX_HTTP_CLOSE;
     }
     if (v.action == 3) {
-        h = ngx_list_push(&r->headers_out.headers);
-        if (h == NULL) {
+        /* Sent by header_filter(): nginx clears all headers of a response that
+         * is refused in a filter. */
+        ctx->redirect.data = ngx_pnalloc(r->pool, v.url.len);
+        if (ctx->redirect.data == NULL) {
             return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
-        h->hash = 1;
-        h->next = NULL;
-        ngx_str_set(&h->key, "Location");
-        h->value.len = v.url.len;
-        h->value.data = ngx_pnalloc(r->pool, v.url.len);
-        if (h->value.data == NULL) {
-            h->hash = 0;
-            return NGX_HTTP_INTERNAL_SERVER_ERROR;
-        }
-        ngx_memcpy(h->value.data, v.url.data, v.url.len);
-        r->headers_out.location = h;
+        ngx_memcpy(ctx->redirect.data, v.url.data, v.url.len);
+        ctx->redirect.len = v.url.len;
     }
     return v.status;
 }
@@ -559,9 +566,9 @@ body_ready(ngx_http_request_t *r)
 
 /* The body as one block, at most `limit` bytes of it. */
 static ngx_int_t
-collect_body(ngx_http_request_t *r, size_t limit, tf_str *out, int *overflow)
+collect_body(ngx_http_request_t *r, size_t limit, tf_str *out, int *overflow, u_char **copy)
 {
-    off_t         total = 0;
+    off_t         at, total = 0;
     size_t        n, want;
     ssize_t       got;
     u_char       *p;
@@ -570,6 +577,7 @@ collect_body(ngx_http_request_t *r, size_t limit, tf_str *out, int *overflow)
 
     ngx_memzero(out, sizeof(*out));
     *overflow = 0;
+    *copy = NULL;
     if (r->request_body == NULL || r->request_body->bufs == NULL) {
         return NGX_OK;
     }
@@ -596,21 +604,26 @@ collect_body(ngx_http_request_t *r, size_t limit, tf_str *out, int *overflow)
     if (p == NULL) {
         return NGX_ERROR;
     }
+    *copy = p;
     out->data = p;
     out->len = want;
     for ( /* void */ ; cl && want; cl = cl->next) {
         b = cl->buf;
         n = ngx_min(want, (size_t) ngx_buf_size(b));
         if (ngx_buf_in_memory(b)) {
-            ngx_memcpy(p, b->pos, n);
-        } else {
-            got = ngx_read_file(b->file, p, n, b->file_pos);
-            if (got != (ssize_t) n) {
+            p = ngx_cpymem(p, b->pos, n);
+            want -= n;
+            continue;
+        }
+        if (n && !b->in_file) {
+            return NGX_ERROR;
+        }
+        for (at = b->file_pos; n; n -= got, at += got, p += got, want -= got) {
+            got = ngx_read_file(b->file, p, n, at);
+            if (got <= 0) {
                 return NGX_ERROR;
             }
         }
-        p += n;
-        want -= n;
     }
     return NGX_OK;
 }
@@ -664,7 +677,7 @@ start(ngx_http_request_t *r, loc_conf_t *conf, ctx_t **out)
     ctx_t               *ctx;
     tf_str               s;
     ngx_int_t            n;
-    ngx_str_t            scheme, host, *d;
+    ngx_str_t            scheme, host;
     ngx_uint_t           i;
     ngx_list_part_t     *part;
     ngx_table_elt_t     *h;
@@ -743,6 +756,23 @@ start(ngx_http_request_t *r, loc_conf_t *conf, ctx_t **out)
         }
     }
 
+    return NGX_OK;
+}
+
+
+/* Holds and decoys belong to the location. After an internal redirect they are
+ * looked at again, even if the rules are the same. */
+static ngx_int_t
+check_client(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
+{
+    ngx_str_t   *d;
+    ngx_uint_t   i;
+
+    ctx->conf = conf;
+    ctx->uri = r->uri;
+    ctx->client_held = 0;
+    ctx->decoy = 0;
+
     tracker_check(r, conf, ctx);
 
     if (conf->decoys) {
@@ -755,7 +785,16 @@ start(ngx_http_request_t *r, loc_conf_t *conf, ctx_t **out)
         }
     }
     set_number(ctx->tx, "decoy", ctx->decoy);
-    return NGX_OK;
+
+    if (ctx->decoy && !ctx->client_held) {
+        tracker_hold(r, conf);
+    }
+    if (conf->mode == MODE_ON && (ctx->client_held || ctx->decoy)) {
+        ctx->blocked = 1;
+        /* A decoy looks like an ordinary miss. */
+        return ctx->client_held ? NGX_HTTP_FORBIDDEN : NGX_HTTP_NOT_FOUND;
+    }
+    return NGX_DECLINED;
 }
 
 
@@ -788,9 +827,20 @@ matched_rule(ctx_t *ctx)
 
 
 static ngx_int_t
+body_too_large(ngx_http_request_t *r, ctx_t *ctx)
+{
+    ctx->blocked = 1;
+    ngx_log_error(NGX_LOG_WARN, r->connection->log, 0, "tripfuse: request body is over SecRequestBodyLimit");
+    return NGX_HTTP_REQUEST_ENTITY_TOO_LARGE;
+}
+
+
+static ngx_int_t
 inspect(ngx_http_request_t *r)
 {
     int                        overflow, partial;
+    u_char                    *copy = NULL;
+    ngx_uint_t                 fresh = 0;
     ctx_t                     *ctx;
     size_t                     limit;
     tf_str                     body;
@@ -838,26 +888,16 @@ inspect(ngx_http_request_t *r)
             return engine_failed(r, conf, ctx);
         }
         ctx->earlier = earlier;
-        if (ctx->decoy && !ctx->client_held) {
-            tracker_hold(r, conf);
-        }
-        if (conf->mode == MODE_ON) {
-            if (ctx->client_held) {
-                ctx->blocked = 1;
-                return NGX_HTTP_FORBIDDEN;
-            }
-            if (ctx->decoy) {
-                ctx->blocked = 1;     /* looks like an ordinary miss */
-                return NGX_HTTP_NOT_FOUND;
-            }
-        }
-        rc = run_phase(r, conf, ctx, 1);
+        fresh = 1;
+    }
+
+    /* These depend on the location, and a redirect can lead to a stricter one. */
+    if (ctx->conf != conf || ctx->uri.len != r->uri.len || ctx->uri.data != r->uri.data) {
+        rc = check_client(r, conf, ctx);
         if (rc != NGX_DECLINED) {
             return rc;
         }
     }
-
-    /* Outside the block above: a redirect can lead to a stricter location. */
     if (conf->mode == MODE_ON && conf->pqc == PQC_REQUIRE && ctx->pqc != 2) {
         ctx->blocked = 1;
         ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
@@ -865,15 +905,30 @@ inspect(ngx_http_request_t *r)
         return NGX_HTTP_FORBIDDEN;
     }
 
+    if (fresh) {
+        rc = run_phase(r, conf, ctx, 1);
+        if (rc != NGX_DECLINED) {
+            return rc;
+        }
+    }
+
     if (ctx->request_done) {
         return NGX_DECLINED;
     }
+
+    limit = tf_rules_body_limit(conf->rules, &partial);
 
     if (!ctx->body_read && tf_tx_body_access(ctx->tx) == 1
         && (r->headers_in.content_length_n > 0 || r->headers_in.chunked))
     {
         if (ctx->waiting_body) {
             return NGX_DONE;
+        }
+        /* Known too large: refuse before the upload, not after it. */
+        if (r->headers_in.content_length_n > 0 && (uint64_t) r->headers_in.content_length_n > limit
+            && !partial && tf_tx_blocking(ctx->tx) == 1)
+        {
+            return body_too_large(r, ctx);
         }
         r->request_body_in_persistent_file = 0;
         rc = ngx_http_read_client_request_body(r, body_ready);
@@ -887,22 +942,21 @@ inspect(ngx_http_request_t *r)
     }
 
     ctx->request_done = 1;
-    limit = tf_rules_body_limit(conf->rules, &partial);
     if (ctx->body_read) {
-        if (collect_body(r, limit, &body, &overflow) != NGX_OK) {
+        if (collect_body(r, limit, &body, &overflow, &copy) != NGX_OK) {
             return engine_failed(r, conf, ctx);
         }
         if (overflow && !partial && tf_tx_blocking(ctx->tx) == 1) {
-            ctx->blocked = 1;
-            ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
-                          "tripfuse: request body is over SecRequestBodyLimit");
-            return NGX_HTTP_REQUEST_ENTITY_TOO_LARGE;
+            return body_too_large(r, ctx);
         }
     } else {
         ngx_memzero(&body, sizeof(body));
         overflow = 0;
     }
     tf_tx_request_body(ctx->tx, body, overflow);
+    if (copy) {
+        ngx_pfree(r->pool, copy);
+    }
     return run_phase(r, conf, ctx, 2);
 }
 
@@ -959,11 +1013,26 @@ header_filter(ngx_http_request_t *r)
     ngx_list_part_t  *part;
     ngx_table_elt_t  *h;
 
-    if (r != r->main) {
+    /* 101 and early hints have no body, and hints are not the response yet. */
+    if (r != r->main || (r->headers_out.status && r->headers_out.status < NGX_HTTP_OK)) {
         return next_header_filter(r);
     }
     conf = ngx_http_get_module_loc_conf(r, ngx_http_tripfuse_module);
     ctx = find_ctx(r);
+    if (ctx && ctx->redirect.len && r->headers_out.location == NULL
+        && r->headers_out.status >= NGX_HTTP_SPECIAL_RESPONSE && r->headers_out.status < NGX_HTTP_BAD_REQUEST)
+    {
+        h = ngx_list_push(&r->headers_out.headers);
+        if (h == NULL) {
+            return NGX_ERROR;
+        }
+        h->hash = 1;
+        h->next = NULL;
+        ngx_str_set(&h->key, "Location");
+        h->value = ctx->redirect;
+        r->headers_out.location = h;
+        ctx->redirect.len = 0;
+    }
     if (ctx == NULL || ctx->tx == NULL || ctx->blocked || ctx->headers_seen || conf->rules == NULL) {
         return next_header_filter(r);
     }
@@ -1024,7 +1093,9 @@ hold_body(ngx_http_request_t *r, ctx_t *ctx, ngx_chain_t *in, ngx_uint_t *last)
         if (in->buf->last_buf) {
             *last = 1;
         }
-        if (n == 0 && !in->buf->last_buf && !in->buf->last_in_chain) {
+        /* An empty buffer that ends nothing must not be sent again: the write
+         * filter refuses one that has lost its flush or sync flag. */
+        if (n == 0 && !in->buf->last_buf) {
             in->buf->pos = in->buf->last;
             in->buf->file_pos = in->buf->file_last;
             continue;
@@ -1101,11 +1172,14 @@ body_filter(ngx_http_request_t *r, ngx_chain_t *in)
 
     if (ctx->held_size > limit && reject && tf_tx_blocking(ctx->tx) == 1) {
         ctx->blocked = 1;
+        ctx->held = NULL;
         return refuse_response(r, NGX_HTTP_INTERNAL_SERVER_ERROR);
     }
     tf_tx_response_body(ctx->tx, body, ctx->held_size > limit);
+    ngx_pfree(r->pool, (void *) body.data);
     rc = run_phase(r, conf, ctx, 4);
     if (rc != NGX_DECLINED) {
+        ctx->held = NULL;
         return refuse_response(r, rc);
     }
 
@@ -1128,11 +1202,12 @@ log_handler(ngx_http_request_t *r)
     uint32_t     rule;
     loc_conf_t  *conf;
 
-    conf = ngx_http_get_module_loc_conf(r, ngx_http_tripfuse_module);
     ctx = find_ctx(r);
-    if (ctx == NULL || ctx->tx == NULL || conf->rules == NULL) {
+    if (ctx == NULL || ctx->tx == NULL || ctx->conf == NULL) {
         return NGX_OK;
     }
+    /* Not that of the current location, which may be an error page's. */
+    conf = ctx->conf;
     if (!ctx->headers_seen) {
         tf_tx_response_status(ctx->tx, (int) (r->err_status ? r->err_status : r->headers_out.status),
                               str(r->http_protocol));
@@ -1297,8 +1372,11 @@ compile(ngx_conf_t *cf, loc_conf_t *c)
         return NGX_CONF_OK;
     }
     cln = ngx_pool_cleanup_add(cf->pool, 0);
+    if (cln == NULL) {
+        return NGX_CONF_ERROR;
+    }
     c->rules = tf_rules_new();
-    if (cln == NULL || c->rules == NULL) {
+    if (c->rules == NULL) {
         return NGX_CONF_ERROR;
     }
     cln->handler = rules_cleanup;

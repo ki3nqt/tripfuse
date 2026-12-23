@@ -292,6 +292,17 @@ class Requests(Base):
         self.assertEqual(self.curl("/?a=ok"), "403")
         self.assertEqual(Backend.seen, [])
 
+    def test_too_large_a_body_is_refused_before_it_is_sent(self):
+        self.start(rules=BASE + 'SecRule REQUEST_URI "@streq /upload" "id:24,phase:1,pass,nolog,ctl:requestBodyAccess=Off"\n')
+        head = "POST %s HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: %d\r\n\r\n"
+        for size in (100_001, 40_000_000):
+            with socket.create_connection(("127.0.0.1", self.port)) as s:
+                s.sendall((head % ("/", size)).encode())
+                s.settimeout(3)
+                self.assertIn(b" 413 ", s.recv(4096)[:20])
+        self.assertIn(b" 200 ", self.raw((head % ("/", 100_000)).encode() + b"a" * 100_000)[:20])
+        self.assertIn(b" 200 ", self.raw((head % ("/upload", 200_000)).encode() + b"a" * 200_000)[:20])
+
     def test_satisfy_any_still_asks_for_a_password(self):
         self.start(location=self.LOCAL + "satisfy any; deny all; auth_basic x; auth_basic_user_file users;", check=True)
         (self.dir / "users").write_text("u:{PLAIN}p\n")
@@ -381,6 +392,41 @@ SecRule RESPONSE_STATUS "@eq 404" "id:31,phase:3,deny,status:410"
                 self.assertEqual(self.curl("/leak", "-I"), "200")
                 self.stop()
 
+    def test_a_redirect_carries_one_location_in_every_phase(self):
+        rules = self.RULES + '''SecRule REQUEST_URI "@streq /early" "id:32,phase:1,redirect:https://example.com/1"
+SecRule ARGS:p "@streq 2" "id:33,phase:2,redirect:https://example.com/2"
+SecRule ARGS:p "@streq 3" "id:34,phase:3,redirect:https://example.com/3"
+SecRule ARGS:p "@streq 4" "id:35,phase:4,redirect:https://example.com/4"
+'''
+        self.start(rules=rules)
+        for path, n in (("/early", 1), ("/?p=2", 2), ("/?p=3", 3), ("/leaf?p=4", 4)):
+            head = self.curl(path, "-i", code=False).lower()
+            self.assertIn(" 302 ", head[:16], path)
+            self.assertEqual(re.findall(r"\nlocation: (\S+)", head), [f"https://example.com/{n}"], path)
+
+    def test_switching_protocols_is_not_held_back(self):
+        """A 101 has no body to wait for, even with a Content-Type."""
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            def serve():
+                c, _ = server.accept()
+                with c:
+                    c.recv(65536)
+                    c.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\nContent-Type: text/html\r\n\r\nhello")
+                    c.recv(10)
+            threading.Thread(target=serve, daemon=True).start()
+            self.start(rules=self.RULES, server=f'''location /ws {{ tripfuse on; tripfuse_rules_file rules.conf; proxy_http_version 1.1;
+                proxy_set_header Upgrade x; proxy_set_header Connection Upgrade; proxy_pass http://127.0.0.1:{server.getsockname()[1]}; }}''')
+            with socket.create_connection(("127.0.0.1", self.port)) as s:
+                s.sendall(b"GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: x\r\nConnection: Upgrade\r\n\r\n")
+                s.settimeout(3)
+                out = b""
+                while b"hello" not in out:
+                    part = s.recv(4096)
+                    if not part:
+                        break
+                    out += part
+            self.assertTrue(out.startswith(b"HTTP/1.1 101 "), out)
+
     def test_response_over_the_limit_passes_whole(self):
         self.start(rules=self.RULES)
         self.assertEqual(self.curl("/big"), "200")
@@ -467,6 +513,36 @@ SecRule TX:agent_id "@streq https://agent.test" "id:41,phase:1,pass,nolog,setvar
         self.assertEqual(self.curl("/.env"), "200")
         self.assertEqual(self.curl("/"), "200")
         self.assertIn("would be held", self.log())
+
+    def test_a_trial_location_cannot_hold_a_client_for_real(self):
+        self.start(http="tripfuse_tracker_zone t:1m;", location=self.TRACK,
+                   server="location /trial/ { %s proxy_pass http://127.0.0.1:%d; }" % (
+                       self.TRACK.replace("tripfuse on", "tripfuse detect").replace("/.env", "/trial/.env"), self.backend.server_port))
+        self.assertEqual(self.curl("/trial/.env"), "200")
+        self.assertIn("would be held", self.log())
+        self.assertEqual(self.curl("/"), "200")
+        self.assertEqual(self.curl("/.env"), "404")
+        self.assertEqual(self.curl("/"), "403")
+        self.assertEqual(self.curl("/trial/"), "200")
+
+    def test_error_page_does_not_hide_a_probe(self):
+        """The error page has a location, and a path, of its own."""
+        self.start(http="tripfuse_tracker_zone t:1m;", location=self.TRACK + "proxy_intercept_errors on;",
+                   server="error_page 404 /e.html; location = /e.html { return 200 'none'; }")
+        for i in range(25):
+            last = self.curl(f"/missing{i}")
+        self.assertEqual(last, "403")
+
+    def test_redirect_into_a_location_with_a_tracker(self):
+        """Same rules and mode, so the transaction goes on; holds still count."""
+        same = "tripfuse on; tripfuse_rules_file rules.conf;"
+        proxy = f"proxy_pass http://127.0.0.1:{self.backend.server_port};"
+        self.start(http=f"tripfuse_tracker_zone t:1m; {same}", location="tripfuse_decoy /.env; tripfuse_tracker zone=t hold=60s;",
+                   server=f"""location /in/ {{ tripfuse_decoy /in/trap; tripfuse_tracker zone=t hold=60s; {proxy} }}
+                              location /a {{ try_files /nope /in/x; }} location /t {{ try_files /nope /in/trap; }}""")
+        self.assertEqual(self.curl("/a", "-d", "a=1"), "200")
+        self.assertEqual(self.curl("/t"), "404")
+        self.assertEqual(self.curl("/a"), "403")
 
     def test_full_zone_keeps_working(self):
         self.start(http="tripfuse_tracker_zone t:64k; set_real_ip_from 127.0.0.1; real_ip_header X-Real-IP;", location=self.TRACK, workers=1)

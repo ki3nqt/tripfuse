@@ -109,6 +109,9 @@ CheckRule "$XSS >= 8" BLOCK;
 - **CPU.** Inspection happens in the nginx worker. A request with a large body takes milliseconds during which that worker does nothing else, so keep `SecRequestBodyLimit` low.
 - **Shared addresses.** Behaviour is counted per IPv4 address or IPv6 /64. People behind one address are held together.
 - **Many addresses.** An attacker who spreads requests thinly stays below the behaviour limits. Rules and decoys still work.
+- **Detection mode keeps its own books.** Behaviour seen in `detect` locations never holds a client in `on` locations. A client that uses both takes two entries in the tracker zone.
+- **Bodies without a length.** A body that announces more than `SecRequestBodyLimit` is refused before it is read. A chunked one is read first, so set `client_max_body_size` as well.
+- **Subrequests** (`auth_request`, `mirror`, SSI) are not inspected on their own; nginx skips the access phase for them.
 - **Agent signatures** can be replayed until they expire, only Ed25519 is supported, and Ed25519 is not post-quantum. The IETF draft may still change.
 - **Post-quantum policy** needs TLS to end in this nginx.
 - **Partial responses.** Response rules see only what the application sends. If you inspect responses, add `proxy_set_header Range "";` and `proxy_set_header If-Range "";` so that a client cannot ask for a part.
