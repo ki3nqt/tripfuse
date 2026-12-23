@@ -111,6 +111,9 @@ CheckRule "$XSS >= 8" BLOCK;
 - **Many addresses.** An attacker who spreads requests thinly stays below the behaviour limits. Rules and decoys still work.
 - **Agent signatures** can be replayed until they expire, only Ed25519 is supported, and Ed25519 is not post-quantum. The IETF draft may still change.
 - **Post-quantum policy** needs TLS to end in this nginx.
+- **Partial responses.** Response rules see only what the application sends. If you inspect responses, add `proxy_set_header Range "";` and `proxy_set_header If-Range "";` so that a client cannot ask for a part.
+- **Error pages.** A named location with a content handler such as `proxy_pass` does not get a refused request; the client sees the built-in error page. `error_page 403 /path` does work with `proxy_pass`, but the service behind it receives the original request headers.
+- **Other access modules.** With `satisfy any`, a third-party module that runs before tripfuse and grants access ends the phase, and the request is not inspected. The modules that come with nginx run later.
 - **Not supported:** persistent collections (`ip.*`, `global.*`), XPath other than `/*` and `//@*`, regex look-around, Lua, ModSecurity audit logs, NAXSI `if:` conditions, and compressed responses from the application.
 - **Not tested:** HTTP/3, WebSocket messages, Windows.
 
