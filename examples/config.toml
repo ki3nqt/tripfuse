@@ -1,0 +1,24 @@
+# Every setting is optional. Without `enforce = true` nothing is ever contained.
+enforce = false
+# webhook_url = "https://soar.internal.example/tripfuse"
+
+# Scanners, backup and break-glass accounts. They still raise alerts.
+allowlist = ["actor:svc-backup", "actor:svc-scanner-*", "actor:breakglass", "host:dc-*"]
+
+[scoring]
+window = 120        # seconds of history that count together
+burst = 10          # seconds in which different actions count as machine tempo
+burst_actions = 4
+
+[lease]
+ttl = 900
+quiet = 300
+max_ttl = 7200
+
+[behavior_budget]
+active = 3
+per_period = 5
+
+[canary_budget]
+active = 10
+per_period = 20

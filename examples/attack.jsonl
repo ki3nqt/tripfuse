@@ -1,0 +1,5 @@
+{"event_time":"2026-01-10T03:00:00Z","actor":"j.doe","host":"web-01","action":"port_scan","tactic":"reconnaissance"}
+{"event_time":"2026-01-10T03:00:02Z","actor":"j.doe","host":"web-01","action":"read_env_file","tactic":"credential-access"}
+{"event_time":"2026-01-10T03:00:03Z","actor":"j.doe","host":"web-01","action":"list_shares","tactic":"discovery"}
+{"event_time":"2026-01-10T03:00:05Z","actor":"j.doe","host":"db-02","action":"remote_login","tactic":"lateral-movement"}
+{"event_time":"2026-01-10T03:00:14Z","actor":"j.doe","host":"db-02","action":"read_file","tactic":"collection","target":"backup-admin.kdbx","canary":true}
