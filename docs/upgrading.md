@@ -1,0 +1,45 @@
+# Upgrading
+
+## After 0.2.0
+
+Run `nginx -t` with the new module and your rules before you reload, and spend some time in `tripfuse detect;` if clients of your own send multipart bodies.
+
+### Rules that no longer load
+
+These used to load and then did something else than they say. Each error names the line.
+
+| Rule text | Why it is an error now | What to do |
+|---|---|---|
+| `SecArgumentSeparator` with more than one character | It was ignored | Give the one character. It now takes effect |
+| `SecCookieFormat` other than `0` | It was ignored | Remove it |
+| `SecRequestBodyLimitAction`, `SecResponseBodyLimitAction` with an unknown value | A typo switched the limit to the other action | `Reject` or `ProcessPartial` |
+| `ARGS:/pattern` without the closing `/` | It swallowed the targets after it | Close it, or write `ARGS:/^\/name$/` for a name that begins with `/` |
+| `pass` on a later link of a chain | It overruled the action of the first link | Put the action on the first link |
+| NAXSI `wl:` with positive and negative numbers together, `wl:-0`, or `0` together with others | The list could end up allowing every rule | Split it into several `BasicRule` lines |
+
+### Requests that are now refused
+
+With `rules/recommended.conf`, these get 400 because applications read them in different ways:
+
+- multipart bodies with an unusual boundary, bare CR in part headers, the boundary inside a part, `filename*=` alone, a backslash in a quoted value, or `Content-Transfer-Encoding` other than `7bit`, `8bit` or `binary`;
+- more than one `Content-Type` header on a request with a body, or a character set that is not a superset of ASCII;
+- JSON numbers outside RFC 8259, such as `01` or `-inf`;
+- JSON in which long names repeat so often that they outgrow the body many times over.
+
+A body that announces more than `SecRequestBodyLimit` gets its 413 before the upload.
+
+### Rules that now match
+
+- `PATH_INFO`, `SERVER_NAME`, `SERVER_PORT` and `REMOTE_PORT` have values. They were always empty.
+- `SecRequestBodyNoFilesLimit` takes effect.
+- Cookie names and values are trimmed. A cookie without `=` is now also a value in `REQUEST_COOKIES`.
+- With NAXSI rules, JSON bodies are parsed without a rule that asks for it.
+- After an internal redirect, holds and decoys of the new location count even if it shares its rules with the first one.
+
+### Behaviour of clients
+
+`detect` locations keep separate tracker entries. If you use one zone for both modes, plan for two entries per client.
+
+### Building
+
+Rust 1.85 is needed, before it was 1.82. If you call the C interface yourself: `tf_tx_connection` takes the two port numbers.
