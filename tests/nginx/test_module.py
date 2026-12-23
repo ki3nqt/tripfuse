@@ -1,0 +1,413 @@
+#!/usr/bin/env python3
+"""End-to-end tests of the module inside a real nginx.
+
+    NGINX_PREFIX=/path/to/nginx python3 -m unittest -v tests/nginx/test_module.py
+
+Needs `openssl` on PATH or in OPENSSL. The post-quantum test is skipped if it
+is older than 3.5.
+"""
+import base64
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+PREFIX = Path(os.environ["NGINX_PREFIX"])
+OPENSSL = os.environ.get("OPENSSL", "openssl")
+BASE = '''SecRuleEngine On
+SecRequestBodyAccess On
+SecRequestBodyLimit 100000
+SecRule REQUEST_HEADERS:Content-Type "@rx ^application/json" "id:1,phase:1,pass,nolog,ctl:requestBodyProcessor=JSON"
+SecRule REQBODY_ERROR "!@eq 0" "id:2,phase:2,deny,status:400,msg:'bad body'"
+SecRule ARGS "@contains attack" "id:10,phase:2,deny,status:403,msg:'attack'"
+SecRule REQUEST_URI "@contains goaway" "id:11,phase:1,drop"
+SecRule REQUEST_URI "@contains moved" "id:12,phase:1,redirect:https://example.com/x"
+'''
+
+
+class Backend(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    seen = []
+
+    def do_GET(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(n)
+        Backend.seen.append((self.path, body))
+        out = b"ok"
+        if self.path.startswith("/leak"):
+            out = b"x" * 5000 + b"SECRET-TOKEN" + b"y" * 5000
+        elif self.path.startswith("/big"):
+            out = b"z" * 3_000_000
+        elif self.path.startswith("/len"):
+            out = str(len(body)).encode() + b" " + hashlib.sha256(body).hexdigest().encode()
+        self.send_response(404 if self.path.startswith("/missing") else 200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(out)
+
+    do_POST = do_HEAD = do_PUT = do_GET
+
+    def log_message(self, *_):
+        pass
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class Base(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.backend = ThreadingHTTPServer(("127.0.0.1", 0), Backend)
+        threading.Thread(target=cls.backend.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.backend.shutdown()
+        cls.backend.server_close()
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.dir.chmod(0o755)
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        Backend.seen.clear()
+
+    def start(self, server="", http="", rules=BASE, location="tripfuse on; tripfuse_rules_file rules.conf;", listen="", workers=2, check=True):
+        self.port, self.tls = free_port(), free_port()
+        (self.dir / "rules.conf").write_text(rules)
+        (self.dir / "html").mkdir(exist_ok=True)
+        (self.dir / "nginx.conf").write_text(f'''
+load_module {PREFIX}/modules/ngx_http_tripfuse_module.so;
+worker_processes {workers}; pid {self.dir}/pid; error_log {self.dir}/error.log info;
+events {{ worker_connections 256; }}
+http {{
+    log_format w '$status $tripfuse_action $tripfuse_rule $tripfuse_agent $tripfuse_pqc';
+    access_log {self.dir}/access.log w;
+    client_max_body_size 50m;
+    client_body_temp_path {self.dir}/b; proxy_temp_path {self.dir}/p; fastcgi_temp_path {self.dir}/f; uwsgi_temp_path {self.dir}/u; scgi_temp_path {self.dir}/s;
+    {http}
+    server {{
+        listen 127.0.0.1:{self.port};
+        {listen.replace("TLS", f"127.0.0.1:{self.tls}")}
+        {server}
+        location / {{ {location} proxy_pass http://127.0.0.1:{self.backend.server_port}; }}
+    }}
+}}''')
+        command = [str(PREFIX / "sbin/nginx"), "-p", str(self.dir), "-c", str(self.dir / "nginx.conf")]
+        if not check:
+            return subprocess.run([*command, "-t"], capture_output=True, text=True)
+        self.nginx = subprocess.Popen([*command, "-g", "daemon off;"], stderr=subprocess.PIPE, text=True)
+        self.addCleanup(self.stop)
+        for _ in range(100):
+            try:
+                socket.create_connection(("127.0.0.1", self.port), 1).close()
+                return
+            except OSError:
+                if self.nginx.poll() is not None:
+                    self.fail(self.nginx.stderr.read())
+                time.sleep(0.05)
+        self.fail("nginx did not start")
+
+    def stop(self):
+        self.nginx.terminate()
+        self.nginx.wait(20)
+        self.nginx.stderr.close()
+        log = self.log()
+        for bad in ("exited on signal", "[alert]", "[emerg]", "internal error"):
+            if bad in log:
+                self.fail(f"{bad} in the log: " + "\n".join(l for l in log.splitlines() if bad in l)[:2000])
+
+    def log(self, name="error.log"):
+        # Log lines follow the response, so give the worker a moment.
+        time.sleep(float(os.environ.get("LOG_DELAY", "0.1")))
+        return (self.dir / name).read_text(errors="replace")
+
+    def curl(self, path="/", *args, code=True):
+        out = subprocess.run(["curl", "-s", "-m", "20", "-g", "--path-as-is", *(["-o", str(self.dir / "out"), "-w", "%{http_code}"] if code else []),
+                              *args, path if "://" in path else f"http://127.0.0.1:{self.port}{path}"], capture_output=True)
+        return out.stdout.decode(errors="replace")
+
+    def body(self):
+        return (self.dir / "out").read_bytes()
+
+
+class Requests(Base):
+    def test_actions(self):
+        self.start()
+        self.assertEqual(self.curl("/?a=fine"), "200")
+        self.assertEqual(self.curl("/?a=attack"), "403")
+        self.assertEqual(self.curl("/goaway"), "000")
+        self.assertIn("location: https://example.com/x", self.curl("/moved", "-i", code=False).lower())
+        self.assertEqual([s[0] for s in Backend.seen], ["/?a=fine"])
+        self.assertIn("403 blocked 10", self.log("access.log"))
+        self.assertIn('Access denied. [phase "2"] [id "10"]', self.log())
+
+    def test_detect_only_never_blocks(self):
+        self.start(location="tripfuse detect; tripfuse_rules_file rules.conf;")
+        self.assertEqual(self.curl("/?a=attack"), "200")
+        self.assertEqual(self.curl("/goaway"), "200")
+        self.assertIn("200 detected 10", self.log("access.log"))
+
+    def test_bodies(self):
+        self.start()
+        self.assertEqual(self.curl("/", "-d", "a=1&b=att%61ck"), "403")
+        self.assertEqual(self.curl("/", "-F", "a=attack"), "403")
+        self.assertEqual(self.curl("/", "-H", "Content-Type: application/json", "-d", '{"a":["att\\u0061ck"]}'), "403")
+        self.assertEqual(self.curl("/", "-H", "Content-Type: application/json", "-d", '{"a":'), "400")
+        self.assertEqual(self.curl("/", "-H", "Transfer-Encoding: chunked", "-d", "a=attack"), "403")
+        (self.dir / "data").write_text("a=" + "b" * 200_000)
+        self.assertEqual(self.curl("/", "-d", f"@{self.dir}/data"), "413")
+        self.assertEqual(Backend.seen, [])
+
+    def test_body_reaches_the_application_unchanged(self):
+        self.start(rules=BASE.replace("100000", "9000000"))
+        for size in (0, 1, 1000, 16_384, 70_000, 5_000_000):
+            data = os.urandom(size).hex()[:size].encode()
+            (self.dir / "data").write_bytes(data)
+            for extra in ([], ["-H", "Transfer-Encoding: chunked"]):
+                self.assertEqual(self.curl("/len", "--data-binary", f"@{self.dir}/data", "-H", "Content-Type: text/plain", *extra), "200")
+                self.assertEqual(self.body().decode(), f"{size} {hashlib.sha256(data).hexdigest()}")
+
+    def test_body_sent_slowly_in_pieces(self):
+        self.start()
+        for body, want in ((b"a=12345678", b"200"), (b"a=attack!!", b"403")):
+            with socket.create_connection(("127.0.0.1", self.port)) as s:
+                s.sendall(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-www-form-urlencoded\r\nConnection: close\r\nContent-Length: 10\r\n\r\n")
+                for i in range(len(body)):
+                    time.sleep(0.01)
+                    s.sendall(body[i:i + 1])
+                self.assertIn(want, s.recv(4096).split(b"\r\n")[0])
+
+    def test_client_leaves_in_the_middle_of_a_body(self):
+        self.start()
+        for _ in range(30):
+            s = socket.create_connection(("127.0.0.1", self.port))
+            s.sendall(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\nabc")
+            s.close()
+        self.assertEqual(self.curl("/"), "200")
+
+    def test_keepalive_mixes_blocked_and_passed(self):
+        self.start()
+        u = f"http://127.0.0.1:{self.port}"
+        out = subprocess.run(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code},", u + "/?a=1", "-o", "/dev/null", u + "/?a=attack",
+                              "-o", "/dev/null", u + "/?a=2"], capture_output=True, text=True).stdout
+        self.assertEqual(out, "200,403,200,")
+
+    def test_error_page_and_internal_redirect(self):
+        self.start(server="error_page 403 /denied.html; location = /denied.html { return 200 'custom'; } location /try { tripfuse on; tripfuse_rules_file rules.conf; try_files /nope /missing-too @app; } location @app { return 201; }")
+        self.assertEqual((self.curl("/?a=attack"), self.body()), ("403", b"custom"))
+        self.assertEqual(self.curl("/try?a=attack"), "403")
+        self.assertEqual(self.curl("/try?a=b"), "201")
+
+    def test_log_lines_cannot_be_forged(self):
+        self.start(rules=BASE + '''SecRule ARGS "@contains zz" "id:20,phase:2,pass,log,logdata:'%{MATCHED_VAR}'"\n''')
+        self.curl('/?a=zz%0A2026/01/01+[id+"999"]')
+        lines = [l for l in self.log().splitlines() if '[id "20"]' in l]
+        self.assertEqual(len(lines), 1)
+        self.assertIn(r'zz\x0a2026/01/01 [id \"999\"]', lines[0])
+
+
+class Responses(Base):
+    RULES = BASE + '''SecResponseBodyAccess On
+SecResponseBodyLimit 100000
+SecRule RESPONSE_BODY "@contains SECRET-TOKEN" "id:30,phase:4,deny,status:502,msg:'leak'"
+SecRule RESPONSE_STATUS "@eq 404" "id:31,phase:3,deny,status:410"
+'''
+
+    def test_leak_is_replaced_not_truncated(self):
+        for extra in ("", "gzip on; gzip_min_length 1; gzip_types *;"):
+            with self.subTest(extra):
+                self.start(rules=self.RULES, http=extra)
+                self.assertEqual(self.curl("/leak", "--compressed"), "502")
+                self.assertNotIn(b"SECRET", self.body())
+                self.assertEqual(self.curl("/ok", "--compressed"), "200")
+                self.assertEqual(self.body(), b"ok")
+                self.assertEqual(self.curl("/missing"), "410")
+                self.assertEqual(self.curl("/leak", "-I"), "200")
+                self.stop()
+
+    def test_response_over_the_limit_passes_whole(self):
+        self.start(rules=self.RULES)
+        self.assertEqual(self.curl("/big"), "200")
+        self.assertEqual(self.body(), b"z" * 3_000_000)
+
+    def test_static_file_and_range(self):
+        (self.dir / "html").mkdir()
+        (self.dir / "html/a.html").write_bytes(b"q" * 50_000)
+        (self.dir / "html/s.html").write_bytes(b"q" * 50_000 + b"SECRET-TOKEN")
+        self.start(rules=self.RULES, server="location /f/ { tripfuse on; tripfuse_rules_file rules.conf; alias html/; }")
+        self.assertEqual((self.curl("/f/a.html"), self.body()), ("200", b"q" * 50_000))
+        self.assertEqual(self.curl("/f/s.html"), "502")
+        self.curl("/f/s.html", "-r", "50000-50011")
+        self.assertNotIn(b"SECRET", self.body())
+
+
+class Agents(Base):
+    def setUp(self):
+        super().setUp()
+        key = subprocess.run([OPENSSL, "genpkey", "-algorithm", "ed25519"], capture_output=True, check=True).stdout
+        (self.dir / "key.pem").write_bytes(key)
+        der = subprocess.run([OPENSSL, "pkey", "-in", self.dir / "key.pem", "-pubout", "-outform", "DER"], capture_output=True, check=True).stdout
+        b64 = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+        x = b64(der[-32:])
+        self.keyid = b64(hashlib.sha256(f'{{"crv":"Ed25519","kty":"OKP","x":"{x}"}}'.encode()).digest())
+        (self.dir / "agents.json").write_text(json.dumps({"agents": [{"url": "https://agent.test", "keys": [{"kty": "OKP", "crv": "Ed25519", "x": x}]}]}))
+
+    def signed(self, host="shop.test"):
+        now = int(time.time())
+        params = f'("@authority" "signature-agent";key="s");created={now};expires={now + 60};keyid="{self.keyid}";alg="ed25519";tag="web-bot-auth"'
+        base = f'"@authority": {host}\n"signature-agent";key="s": "https://agent.test"\n"@signature-params": {params}'
+        (self.dir / "m").write_text(base)
+        sig = subprocess.run([OPENSSL, "pkeyutl", "-sign", "-rawin", "-inkey", self.dir / "key.pem", "-in", self.dir / "m"], capture_output=True, check=True).stdout
+        return ["-H", f"Host: {host}", "-H", 'Signature-Agent: s="https://agent.test"', "-H", f"Signature-Input: s={params}",
+                "-H", f"Signature: s=:{base64.b64encode(sig).decode()}:"]
+
+    def test_identity_is_proved_not_claimed(self):
+        self.start(location="tripfuse on; tripfuse_rules_file rules.conf; tripfuse_agents agents.json;",
+                   rules=BASE + '''SecRule TX:agent "@streq invalid" "id:40,phase:1,deny,status:401,msg:'%{tx.agent_id}'"
+SecRule TX:agent_id "@streq https://agent.test" "id:41,phase:1,pass,nolog,setvar:tx.good=1"\n''')
+        good = self.signed()
+        self.assertEqual(self.curl("/", *good), "200")
+        self.assertIn("passed - https://agent.test", self.log("access.log"))
+        self.assertEqual(self.curl("/", *["Host: other.test" if a.startswith("Host:") else a for a in good]), "401")
+        self.assertEqual(self.curl("/", "-A", "GPTBot/1.0"), "200")
+        # Being verified does not exempt anyone from the rules.
+        self.assertEqual(self.curl("/?a=attack", *good), "403")
+
+    TRACK = "tripfuse on; tripfuse_rules_file rules.conf; tripfuse_agents agents.json; tripfuse_decoy /backup.sql /.env; tripfuse_tracker zone=t paths=20 errors=10 hits=3 window=60s hold=2s;"
+
+    def test_decoy_holds_the_client_for_a_limited_time(self):
+        self.start(http="tripfuse_tracker_zone t:1m;", location=self.TRACK)
+        self.assertEqual(self.curl("/"), "200")
+        self.assertEqual(self.curl("/.env"), "404")
+        self.assertEqual(self.curl("/"), "403")
+        self.assertIn("decoy touched", self.log())
+        time.sleep(3.1)
+        self.assertEqual(self.curl("/"), "200")
+
+    def test_probing_is_held_but_one_signal_alone_is_not(self):
+        self.start(http="tripfuse_tracker_zone t:1m;", location=self.TRACK)
+        for i in range(60):  # a browser or crawler: many pages, no errors
+            self.assertEqual(self.curl(f"/page{i}"), "200")
+        for i in range(12):  # now errors as well
+            last = self.curl(f"/missing{i}")
+        self.assertEqual(last, "403")
+        self.assertIn("machine-like probing", self.log())
+
+    def test_same_errors_on_one_path_are_not_probing(self):
+        self.start(http="tripfuse_tracker_zone t:1m;", location=self.TRACK)
+        for _ in range(40):
+            self.assertEqual(self.curl("/missing"), "404")
+        self.assertEqual(self.curl("/"), "200")
+
+    def test_verified_agent_may_crawl_widely(self):
+        self.start(http="tripfuse_tracker_zone t:1m;", location=self.TRACK)
+        good = self.signed()
+        for i in range(40):
+            self.assertIn(self.curl(f"/missing{i}", *good), ("404",))
+        self.assertEqual(self.curl("/", *good), "200")
+
+    def test_detect_mode_only_reports(self):
+        self.start(http="tripfuse_tracker_zone t:1m;", location=self.TRACK.replace("tripfuse on", "tripfuse detect"))
+        self.assertEqual(self.curl("/.env"), "200")
+        self.assertEqual(self.curl("/"), "200")
+        self.assertIn("would be held", self.log())
+
+    def test_full_zone_keeps_working(self):
+        self.start(http="tripfuse_tracker_zone t:64k; set_real_ip_from 127.0.0.1; real_ip_header X-Real-IP;", location=self.TRACK, workers=1)
+        out = subprocess.run(["bash", "-c", f'for i in $(seq 0 1500); do echo "url=http://127.0.0.1:{self.port}/"; echo "header=\\"X-Real-IP: 10.1.$((i/250)).$((i%250+1))\\""; echo next; echo "output=/dev/null"; echo "write-out=%{{http_code}}\\n"; done | sed \'$!b\' | curl -s -K -'], capture_output=True, text=True).stdout
+        self.assertGreater(out.count("200"), 1400)
+        self.assertEqual(self.curl("/.env", "-H", "X-Real-IP: 10.9.9.9"), "404")
+        self.assertEqual(self.curl("/", "-H", "X-Real-IP: 10.9.9.9"), "403")
+        self.assertEqual(self.curl("/", "-H", "X-Real-IP: 10.9.9.8"), "200")
+
+
+class Tls(Base):
+    def setUp(self):
+        super().setUp()
+        subprocess.run([OPENSSL, "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", self.dir / "k",
+                        "-out", self.dir / "c", "-subj", "/CN=x", "-days", "2"], capture_output=True, check=True)
+        self.listen = f"listen TLS ssl; http2 on; ssl_certificate {self.dir}/c; ssl_certificate_key {self.dir}/k;"
+
+    def request(self, group):
+        r = subprocess.run([OPENSSL, "s_client", "-connect", f"127.0.0.1:{self.tls}", "-groups", group, "-quiet"],
+                           input=b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", capture_output=True, timeout=10)
+        m = re.search(rb"HTTP/1.1 (\d+)", r.stdout)
+        return m and int(m[1])
+
+    def test_post_quantum_policy(self):
+        if b"X25519MLKEM768" not in subprocess.run([OPENSSL, "list", "-kem-algorithms"], capture_output=True).stdout:
+            self.skipTest("needs OpenSSL 3.5")
+        base = "tripfuse on; tripfuse_rules_file rules.conf;"
+        self.start(listen=self.listen, location=base + "tripfuse_pqc require;")
+        self.assertEqual(self.request("X25519MLKEM768"), 200)
+        self.assertEqual(self.request("X25519"), 403)
+        self.assertEqual(self.curl("/"), "403")
+        log = self.log("access.log").splitlines()
+        self.assertEqual([l.split()[-1] for l in log], ["1", "0", "-"])
+        self.stop()
+        self.start(listen=self.listen, location=base + "tripfuse_pqc log;",
+                   rules=BASE + 'SecRule TX:tls_group "@rx (?i)^x25519$" "id:50,phase:1,pass,log,msg:\'%{tx.tls_group}\'"\n')
+        self.assertEqual(self.request("X25519"), 200)
+        self.assertIn("not post-quantum", self.log())
+        self.assertIn('[id "50"]', self.log())
+
+    def test_http2(self):
+        self.start(listen=self.listen, rules=BASE + 'SecRule &REQUEST_HEADERS:Host "@eq 0" "id:60,phase:1,deny,status:400"\n')
+        u = f"https://127.0.0.1:{self.tls}"
+        self.assertEqual(self.curl(u + "/?a=1", "-k", "--http2"), "200")
+        self.assertEqual(self.curl(u + "/?a=attack", "-k", "--http2"), "403")
+        self.assertEqual(self.curl(u + "/", "-k", "--http2", "-d", "a=attack"), "403")
+
+
+class Operations(Base):
+    def test_bad_configuration_is_refused(self):
+        for rules, text in ((BASE + "SecRule ARGS \"@rx (\" \"id:70\"\n", "line 9"), ("SecRule NOPE \"@rx x\" \"id:1\"", "unsupported variable"),
+                            ("SecFoo On", "unsupported directive"), ('SecRule ARGS "@fuzzyHash x" "id:1"', "unsupported operator")):
+            r = self.start(rules=rules, check=False)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn(text, r.stderr)
+        self.assertIn("no rules", self.start(location="tripfuse on;", check=False).stderr)
+
+    def test_rules_add_up_and_can_be_switched_off(self):
+        self.start(http="tripfuse on; tripfuse_rules_file rules.conf;", location="",
+                   server='''location /more { tripfuse_rules 'SecRule ARGS "@contains extra" "id:80,phase:2,deny"'; return 200; } location /off { tripfuse off; proxy_pass http://127.0.0.1:%d; }''' % self.backend.server_port)
+        self.assertEqual(self.curl("/?a=attack"), "403")
+        self.assertEqual(self.curl("/?a=extra"), "200")
+        self.assertEqual(self.curl("/off?a=attack"), "200")
+
+    def test_reload_under_load(self):
+        self.start(http="tripfuse_tracker_zone t:1m;", location="tripfuse on; tripfuse_rules_file rules.conf; tripfuse_tracker zone=t paths=200 errors=100000 hits=100000;")
+        stop, codes = threading.Event(), []
+
+        def load():
+            while not stop.is_set():
+                codes.append((self.curl("/?a=attack"), self.curl("/?a=fine")))
+        threads = [threading.Thread(target=load) for _ in range(4)]
+        [t.start() for t in threads]
+        for _ in range(8):
+            time.sleep(0.3)
+            self.nginx.send_signal(signal.SIGHUP)
+        time.sleep(0.5)
+        stop.set()
+        [t.join() for t in threads]
+        self.assertGreater(len(codes), 10)
+        self.assertEqual(set(codes), {("403", "200")})
+
+
+if __name__ == "__main__":
+    unittest.main()

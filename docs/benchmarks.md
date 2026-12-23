@@ -1,0 +1,51 @@
+# Benchmarks
+
+Run on 2026-12-23 with:
+
+```bash
+python3 bench/bench.py --nginx $NGINX_PREFIX --crs /path/to/coreruleset
+```
+
+| Request | no WAF | tripfuse | ModSecurity |
+|---|---|---|---|
+| GET | 78,451/s, 0.01 ms | 2,845/s, 0.39 ms | 723/s, 1.52 ms |
+| GET, 6 parameters | 65,358/s, 0.05 ms | 2,143/s, 0.34 ms | 507/s, 2.00 ms |
+| POST JSON, 2.4 kB | 69,865/s, 0.05 ms | 449/s, 1.80 ms | 66/s, 16.51 ms |
+| POST form, 9.3 kB | 56,135/s, 0.04 ms | 778/s, 1.08 ms | 111/s, 9.28 ms |
+| GET, SQL injection | 87,479/s, 0.05 ms | 2,200/s, 0.27 ms | 395/s, 3.04 ms |
+| Worker memory after the run, MB | 3 | 35 | 39 |
+
+Requests per second with 16 connections, and median latency with one connection. One nginx worker, small static file, CRS at paranoia level 1, blocking on.
+
+## Versions
+
+nginx 1.30.9, OWASP CRS 4.32.0, tripfuse 0.2.0, ModSecurity 3.0.16 with PCRE2, YAJL and libxml2, ModSecurity-nginx from its main branch, everything built with default options. A virtual machine with two CPU cores; the load generator ran on the same machine.
+
+## Reading the numbers
+
+- **They are rough.** Client and server shared two cores, and the same case varied by up to 40% between runs. The order of the engines did not change.
+- **The baseline does nothing but send a file from memory.** With a real application behind nginx, the share of the WAF is much smaller. The latency column shows what a request costs.
+- **Build ModSecurity with YAJL and libxml2.** Without them it does not look into JSON and XML bodies, appears more than ten times faster on JSON, and fails about 250 CRS tests. Our own first run made that mistake.
+
+## CRS tests in the same runner
+
+| Engine | Passed of 5,478 |
+|---|---|
+| tripfuse 0.2.0 | 5,478 |
+| ModSecurity 3.0.16 | 5,470 |
+
+For ModSecurity, 4 of the 8 failures need a Unicode mapping file that this setup does not load; the other 4 concern multipart headers and were not investigated.
+
+## Worst case
+
+Time in the engine alone, from `engine/examples/profile.rs`:
+
+| Form body | Time |
+|---|---|
+| 1,000 short arguments | 10 ms |
+| 100 kB of ordinary text | 8 ms |
+| 15 kB made of CRS attack strings | 6 ms |
+| 150 kB made of CRS attack strings | 100 ms |
+| 1.5 MB made of CRS attack strings | 550 ms |
+
+The time grows with the size of the body, not faster, but it blocks a worker. This is why `rules/recommended.conf` limits bodies to 128 kB.

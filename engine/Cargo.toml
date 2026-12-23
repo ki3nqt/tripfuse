@@ -1,0 +1,36 @@
+[package]
+name = "tripfuse-engine"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.82"
+license = "Apache-2.0"
+description = "SecLang-compatible WAF engine behind the tripfuse nginx module"
+
+[lib]
+name = "tripfuse"
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+aho-corasick = "1.1"
+base64 = "0.22"
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+libinjectionrs = "0.1.1"
+md-5 = "0.10"
+regex = "1.11"
+regex-syntax = "0.8"
+sha1 = "0.10"
+sha2 = "0.10"
+
+[features]
+trace = []
+
+[[example]]
+name = "profile"
+required-features = ["trace"]
+
+[profile.release]
+lto = true
+codegen-units = 1
+# Panics are caught at the C boundary, so unwinding must stay on.
+panic = "unwind"
+overflow-checks = true

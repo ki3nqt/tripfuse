@@ -1,0 +1,30 @@
+# Documents
+
+| Folder | What goes there | Changed later? |
+|---|---|---|
+| [`adr/`](adr/) | Decisions: context, choice, consequences | Only the status. A new ADR replaces an old one |
+| [`discussions/`](discussions/) | Ideas and arguments that led to a decision, or were dropped | Add to it while open |
+| [`reviews/`](reviews/) | Findings about code or design, and what became of each | Update the state of a finding |
+| [`roadmap.md`](roadmap.md) | What is next | Yes |
+| [`prior-art.md`](prior-art.md) | Related projects and what we take from them | Yes |
+| [`benchmarks.md`](benchmarks.md) | Measured results, with the command and versions | Replace with newer runs |
+
+## Conventions
+
+- ADRs are numbered: `adr/0009-short-title.md`. Start from [the template](adr/0000-template.md). If two branches take the same number, the one merged later renumbers.
+- Discussions and reviews are dated: `2026-12-23-short-title.md`.
+- Name who took part. For an agent, give the model name, and separate what it claimed from what was verified.
+- Write for someone who was not there. Link to commits and tests instead of describing them.
+
+## Decisions
+
+| ADR | Status |
+|---|---|
+| [1. Record decisions](adr/0001-record-decisions.md) | Accepted |
+| [2. Become a WAF engine for nginx](adr/0002-waf-engine-for-nginx.md) | Accepted |
+| [3. Rust engine, thin C module](adr/0003-rust-engine-c-module.md) | Accepted |
+| [4. Run existing rule sets unchanged](adr/0004-rule-compatibility.md) | Accepted |
+| [5. One prefilter for all rules](adr/0005-prefilter.md) | Accepted |
+| [6. Prove agents by signature, judge the rest by behaviour](adr/0006-agents.md) | Accepted |
+| [7. Post-quantum: enforce and observe TLS, no own cryptography](adr/0007-post-quantum.md) | Accepted |
+| [8. Fail closed](adr/0008-fail-closed.md) | Accepted |
