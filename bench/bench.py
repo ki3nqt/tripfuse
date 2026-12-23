@@ -42,7 +42,8 @@ def main():
     p.add_argument("-d", default="4s")
     a = p.parse_args()
     here = Path(__file__).resolve().parent
-    tmp = Path(tempfile.mkdtemp())
+    folder = tempfile.TemporaryDirectory()
+    tmp = Path(folder.name)
     tmp.chmod(0o755)
     subprocess.run(["go", "build", "-o", tmp / "load", here / "load.go"], check=True)
     (tmp / "html").mkdir()
@@ -72,7 +73,7 @@ server {{ listen 127.0.0.1:18090; root {tmp}/html; error_page 405 =200 /f; {conf
                                                   capture_output=True, text=True, check=True).stdout.split(maxsplit=3)
                 run(8, "1s")
                 busy, alone = run(16, a.d), run(1, "2s")
-                result.setdefault(name, {})[engine] = (int(busy[0]), float(busy[2]), float(alone[1]), busy[3].strip())
+                result.setdefault(name, {})[engine] = (int(busy[0]), float(alone[1]), float(busy[2]), busy[3].strip())
             pid = subprocess.run(["pgrep", "-P", str(n.pid)], capture_output=True, text=True).stdout.split()[0]
             rss = next(l for l in Path(f"/proc/{pid}/status").read_text().splitlines() if l.startswith("VmRSS"))
             result.setdefault("Worker memory after the run, MB", {})[engine] = int(rss.split()[1]) // 1024
@@ -81,9 +82,9 @@ server {{ listen 127.0.0.1:18090; root {tmp}/html; error_page 405 =200 /f; {conf
             n.wait()
     print("| Request | no engine | tripfuse | ModSecurity |\n|---|---|---|---|")
     for name, row in result.items():
-        cell = lambda e: str(row[e]) if isinstance(row[e], int) else f"{row[e][0]:,}/s, {row[e][2]:.2f} ms"
+        cell = lambda e: str(row[e]) if isinstance(row[e], int) else f"{row[e][0]:,}/s, {row[e][1]:.2f} ms, {row[e][2]:.2f} ms"
         print(f"| {name} | {cell('none')} | {cell('tripfuse')} | {cell('ModSecurity')} |")
-    print("\nRequests per second with 16 connections; median latency with one connection.\nStatus codes:", {k: {e: v[3] for e, v in r.items()} for k, r in result.items() if isinstance(r["none"], tuple)})
+    print("\nRequests per second with 16 connections; median latency with one connection; 99th percentile with 16.\nStatus codes:", {k: {e: v[3] for e, v in r.items()} for k, r in result.items() if isinstance(r["none"], tuple)})
 
 
 if __name__ == "__main__":

@@ -28,7 +28,7 @@ fn main() {
         t.run(1);
         t.request_body(&body, false);
         t.run(2);
-        for (k, v) in &t.trace {
+        for (k, v) in t.trace.borrow().iter() {
             *cost.entry(*k).or_default() += v;
         }
     }

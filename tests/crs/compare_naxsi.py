@@ -28,7 +28,8 @@ def main():
     p.add_argument("--crs", type=Path, required=True)
     p.add_argument("--max-different", type=int, default=0)
     a = p.parse_args()
-    tmp = Path(tempfile.mkdtemp())
+    folder = tempfile.TemporaryDirectory()
+    tmp = Path(folder.name)
     tmp.chmod(0o755)
     core = a.naxsi.resolve() / "naxsi_rules/naxsi_core.rules"
     (tmp / "ours.conf").write_text(f"SecRuleEngine On\nSecRequestBodyAccess On\nInclude {core}\n{WHITELIST}{CHECKS}")
@@ -75,6 +76,7 @@ server {{ listen 127.0.0.1:18092; location / {{ return 200; }} }} }}''')
                     print(f"{kind}: naxsi {status[0]}, tripfuse {status[1]}: {text[:150]!r}")
     finally:
         n.terminate()
+        n.wait()
     kinds = sorted({k for k, _ in result})
     for k in kinds:
         print(f"{k}: {result[k, 'same']} same, {result[k, 'differ']} differ ({result[k, 'blocked']} blocked by NAXSI)")

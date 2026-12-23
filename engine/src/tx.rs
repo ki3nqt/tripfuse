@@ -89,7 +89,7 @@ pub struct Tx {
     resp_type: Vec<u8>,
     /// Time spent per rule, for examples/profile.rs.
     #[cfg(feature = "trace")]
-    pub trace: HashMap<u32, u128>,
+    pub trace: std::rc::Rc<std::cell::RefCell<HashMap<u32, u128>>>,
 }
 
 /// Overlapping occurrences of lower-case `s` in `v`, ignoring case.
@@ -147,7 +147,7 @@ impl Tx {
             hits: vec![], verdict: None, would: None, allow_all: false, allow_request: false,
             removed: Default::default(), excluded: vec![], processor: None, force_body: false,
             body_access: c.body_access, resp_access: c.resp_access, remote: None, content_type: vec![], content_types: 0, body_failed: false,
-            resp_type: vec![], #[cfg(feature = "trace")] trace: HashMap::new(), rules,
+            resp_type: vec![], #[cfg(feature = "trace")] trace: Default::default(), rules,
         }
     }
 
@@ -867,7 +867,7 @@ impl Tx {
             };
             i += 1;
             #[cfg(feature = "trace")]
-            let _timer = Timer(std::time::Instant::now(), rule.id, &mut self.trace);
+            let _timer = Timer(std::time::Instant::now(), rule.id, self.trace.clone());
             // Cheapest test first: can any value contain what this rule needs?
             if let Some(bit) = rule.links[0].bit {
                 if self.group_bits(rule.links[0].group)[bit / 64] >> (bit % 64) & 1 == 0 {
@@ -943,12 +943,11 @@ impl Tx {
 }
 
 #[cfg(feature = "trace")]
-struct Timer(std::time::Instant, u32, *mut HashMap<u32, u128>);
+struct Timer(std::time::Instant, u32, std::rc::Rc<std::cell::RefCell<HashMap<u32, u128>>>);
 #[cfg(feature = "trace")]
 impl Drop for Timer {
     fn drop(&mut self) {
-        // SAFETY: the map lives in the transaction that created this timer.
-        unsafe { *(*self.2).entry(self.1).or_default() += self.0.elapsed().as_nanos() }
+        *self.2.borrow_mut().entry(self.1).or_default() += self.0.elapsed().as_nanos();
     }
 }
 
@@ -1017,7 +1016,8 @@ SecRule TX:s "@eq 10" "id:2,phase:2,pass,log""#;
         let all: Vec<&str> = words.split_ascii_whitespace().collect();
         for a in &all {
             for b in &all {
-                for w in [a.to_string(), format!("{a}{b}"), format!("{a}_{b}"), format!("1{a}{b}2"), format!("{a}{b}").to_uppercase()] {
+                for w in [a.to_string(), format!("{a}{b}"), format!("{a}_{b}"), format!("1{a}{b}2"), format!("1{a}"), format!("0x1{a}"), format!("1e{a}{b}"), format!("0x{a}_{b}"),
+                    format!("{a}{b}").to_uppercase()] {
                     assert!(super::one_word(w.as_bytes()));
                     assert!(!libinjectionrs::detect_sqli(w.as_bytes()).is_injection(), "{w}");
                     assert!(!libinjectionrs::detect_xss(w.as_bytes()).is_injection(), "{w}");

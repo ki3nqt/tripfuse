@@ -16,6 +16,15 @@ import (
 	"time"
 )
 
+func dial(addr string) net.Conn {
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "load:", err)
+		os.Exit(1)
+	}
+	return c
+}
+
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8080", "")
 	conns := flag.Int("c", 16, "connections")
@@ -34,10 +43,7 @@ func main() {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			c, err := net.Dial("tcp", *addr)
-			if err != nil {
-				panic(err)
-			}
+			c := dial(*addr)
 			r := bufio.NewReader(c)
 			var lat []time.Duration
 			own := map[int]int{}
@@ -54,7 +60,7 @@ func main() {
 				own[resp.StatusCode]++
 				if resp.Close {
 					c.Close()
-					c, _ = net.Dial("tcp", *addr)
+					c = dial(*addr)
 					r = bufio.NewReader(c)
 				}
 			}
@@ -67,6 +73,10 @@ func main() {
 		}()
 	}
 	wg.Wait()
+	if len(all) == 0 {
+		fmt.Fprintln(os.Stderr, "load: no request finished in time")
+		os.Exit(1)
+	}
 	sort.Slice(all, func(i, j int) bool { return all[i] < all[j] })
 	fmt.Printf("%d %.3f %.3f %v\n", int(float64(len(all))/dur.Seconds()),
 		all[len(all)/2].Seconds()*1000, all[len(all)*99/100].Seconds()*1000, codes)

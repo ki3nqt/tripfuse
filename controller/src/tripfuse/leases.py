@@ -119,9 +119,13 @@ class LeaseStore:
 
     def release(self, where: str, args: tuple, by: str) -> list[dict]:
         """A person ends leases early; the subject is then left alone for a while."""
-        found = self.rows(f"state IN {OPEN} AND ({where})", args)
-        for lease in found:
-            self._set(lease, state="REVERTING", retry_at=0.0, last_error=f"released by {by}")
+        found = []
+        for lease in self.rows(f"state IN {OPEN} AND ({where})", args):
+            # The running engine may have reverted it since: do not open it again.
+            done = self.db.execute("UPDATE leases SET state='REVERTING', retry_at=0, last_error=? "
+                                   f"WHERE id=? AND state IN {OPEN}", (f"released by {by}", lease["id"]))
+            if done.rowcount:
+                found += self.rows("id=?", (lease["id"],))
             self.db.execute("INSERT OR REPLACE INTO holds VALUES (?,?)",
                             (lease["subject"], self.clock() + self.cfg.lease.release_hold))
         return found

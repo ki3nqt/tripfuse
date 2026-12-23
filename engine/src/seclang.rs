@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 
 pub type Error = String;
 
+pub const SEVERITIES: [&str; 8] = ["EMERGENCY", "ALERT", "CRITICAL", "ERROR", "WARNING", "NOTICE", "INFO", "DEBUG"];
+
 macro_rules! vars {
     ($($id:ident = $name:literal),* $(,)?) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -590,8 +592,7 @@ fn parse_net(s: &str) -> Result<(IpAddr, u8), Error> {
 }
 
 fn severity(s: &str) -> Result<u8, Error> {
-    const NAMES: [&str; 8] = ["EMERGENCY", "ALERT", "CRITICAL", "ERROR", "WARNING", "NOTICE", "INFO", "DEBUG"];
-    NAMES.iter().position(|n| n.eq_ignore_ascii_case(s)).map(|i| i as u8)
+    SEVERITIES.iter().position(|n| n.eq_ignore_ascii_case(s)).map(|i| i as u8)
         .or_else(|| s.parse().ok().filter(|n| *n < 8)).ok_or_else(|| format!("bad severity {s}"))
 }
 

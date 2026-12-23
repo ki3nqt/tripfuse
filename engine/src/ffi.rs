@@ -2,10 +2,11 @@
 //!
 //! Every entry point catches panics. A transaction that panicked is marked
 //! broken and reports TF_ERROR from then on; the module decides what to do.
+//! Null pointers are errors too, or stand for "nothing" where that makes sense.
 #![allow(clippy::missing_safety_doc)]
 
 use crate::agent::{Agent, Registry, Request};
-use crate::seclang::{Mode, Parser, RuleSet};
+use crate::seclang::{Mode, Parser, RuleSet, SEVERITIES};
 use crate::tx::{Action, Tx, Verdict};
 use std::ffi::{c_char, c_int, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -60,6 +61,24 @@ unsafe fn report(err: *mut c_char, len: usize, msg: &str) -> c_int {
     ERROR
 }
 
+unsafe fn text<'a>(s: *const c_char) -> Option<&'a str> {
+    if s.is_null() { None } else { CStr::from_ptr(s).to_str().ok() }
+}
+
+unsafe fn rules<'a>(r: *mut Rules) -> Result<&'a mut Rules, String> {
+    r.as_mut().ok_or_else(|| "no rules object".into())
+}
+
+unsafe fn loaded<'a>(r: *const Rules) -> Option<&'a RuleSet> {
+    r.as_ref()?.set.as_deref()
+}
+
+unsafe fn put<T>(out: *mut T, value: T) {
+    if !out.is_null() {
+        out.write(value);
+    }
+}
+
 unsafe fn loading(err: *mut c_char, len: usize, f: impl FnOnce() -> Result<(), String>) -> c_int {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(Ok(())) => OK,
@@ -95,42 +114,42 @@ pub unsafe extern "C" fn tf_rules_free(r: *mut Rules) {
 #[no_mangle]
 pub unsafe extern "C" fn tf_rules_add_file(r: *mut Rules, path: *const c_char, err: *mut c_char, len: usize) -> c_int {
     loading(err, len, || {
-        let path = CStr::from_ptr(path).to_str().map_err(|_| "bad path")?;
-        (*r).parser.as_mut().ok_or("rules are already loaded")?.file(Path::new(path))
+        let path = text(path).ok_or("bad path")?;
+        rules(r)?.parser.as_mut().ok_or("rules are already loaded")?.file(Path::new(path))
     })
 }
 #[no_mangle]
 pub unsafe extern "C" fn tf_rules_add_text(r: *mut Rules, text: Str, err: *mut c_char, len: usize) -> c_int {
     loading(err, len, || {
         let text = std::str::from_utf8(text.get()).map_err(|_| "rules are not UTF-8")?;
-        (*r).parser.as_mut().ok_or("rules are already loaded")?.text(text, Path::new("."), "tripfuse_rules")
+        rules(r)?.parser.as_mut().ok_or("rules are already loaded")?.text(text, Path::new("."), "tripfuse_rules")
     })
 }
 #[no_mangle]
 pub unsafe extern "C" fn tf_rules_agents(r: *mut Rules, path: *const c_char, err: *mut c_char, len: usize) -> c_int {
     loading(err, len, || {
-        let path = CStr::from_ptr(path).to_str().map_err(|_| "bad path")?;
+        let path = text(path).ok_or("bad path")?;
         let text = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-        (*r).agents = Some(Rc::new(Registry::from_json(&text)?));
+        rules(r)?.agents = Some(Rc::new(Registry::from_json(&text)?));
         Ok(())
     })
 }
 #[no_mangle]
 pub unsafe extern "C" fn tf_rules_finish(r: *mut Rules, err: *mut c_char, len: usize) -> c_int {
     loading(err, len, || {
-        let set = (*r).parser.take().ok_or("rules are already loaded")?.finish()?;
-        (*r).set = Some(Rc::new(set));
+        let set = rules(r)?.parser.take().ok_or("rules are already loaded")?.finish()?;
+        rules(r)?.set = Some(Rc::new(set));
         Ok(())
     })
 }
 #[no_mangle]
 pub unsafe extern "C" fn tf_rules_count(r: *const Rules) -> usize {
-    (*r).set.as_ref().map_or(0, |s| s.rules)
+    loaded(r).map_or(0, |s| s.rules)
 }
 /// Copies warning number `i`; returns 0 when there is none.
 #[no_mangle]
 pub unsafe extern "C" fn tf_rules_warning(r: *const Rules, i: usize, buf: *mut c_char, len: usize) -> c_int {
-    match (*r).set.as_ref().and_then(|s| s.warnings.get(i)) {
+    match loaded(r).and_then(|s| s.warnings.get(i)) {
         Some(w) => {
             report(buf, len, w);
             1
@@ -140,14 +159,14 @@ pub unsafe extern "C" fn tf_rules_warning(r: *const Rules, i: usize, buf: *mut c
 }
 #[no_mangle]
 pub unsafe extern "C" fn tf_rules_body_limit(r: *const Rules, partial: *mut c_int) -> usize {
-    let Some(s) = (*r).set.as_ref() else { return 0 };
-    *partial = s.cfg.body_partial as c_int;
+    let Some(s) = loaded(r) else { return 0 };
+    put(partial, s.cfg.body_partial as c_int);
     s.cfg.body_limit
 }
 #[no_mangle]
 pub unsafe extern "C" fn tf_rules_response_limit(r: *const Rules, reject: *mut c_int) -> usize {
-    let Some(s) = (*r).set.as_ref() else { return 0 };
-    *reject = s.cfg.resp_reject as c_int;
+    let Some(s) = loaded(r) else { return 0 };
+    put(reject, s.cfg.resp_reject as c_int);
     s.cfg.resp_limit
 }
 
@@ -155,7 +174,8 @@ pub unsafe extern "C" fn tf_rules_response_limit(r: *const Rules, reject: *mut c
 #[no_mangle]
 pub unsafe extern "C" fn tf_tx_new(r: *const Rules, mode: c_int) -> *mut CTx {
     let made = catch_unwind(AssertUnwindSafe(|| {
-        let set = (*r).set.clone()?;
+        let r = r.as_ref()?;
+        let set = r.set.clone()?;
         let mode = match mode {
             0 => Some(Mode::Off),
             1 => Some(Mode::Detect),
@@ -163,7 +183,7 @@ pub unsafe extern "C" fn tf_tx_new(r: *const Rules, mode: c_int) -> *mut CTx {
             _ => None,
         };
         Some(Box::new(CTx {
-            tx: Tx::new(set, mode), agents: (*r).agents.clone(), headers: vec![], method: vec![], uri: vec![], broken: false,
+            tx: Tx::new(set, mode), agents: r.agents.clone(), headers: vec![], method: vec![], uri: vec![], broken: false,
         }))
     }));
     match made {
@@ -207,9 +227,8 @@ pub unsafe extern "C" fn tf_tx_request_header(t: *mut CTx, name: Str, value: Str
 #[no_mangle]
 pub unsafe extern "C" fn tf_tx_set(t: *mut CTx, name: *const c_char, value: Str) -> c_int {
     with(t, |t| {
-        if let Ok(n) = CStr::from_ptr(name).to_str() {
-            t.tx.set_tx(n, value.get());
-        }
+        let Some(n) = text(name) else { return ERROR };
+        t.tx.set_tx(n, value.get());
         OK
     })
 }
@@ -217,7 +236,10 @@ pub unsafe extern "C" fn tf_tx_set(t: *mut CTx, name: *const c_char, value: Str)
 #[no_mangle]
 pub unsafe extern "C" fn tf_tx_get(t: *mut CTx, name: *const c_char, buf: *mut u8, len: usize) -> c_int {
     with(t, |t| {
-        let Some(v) = CStr::from_ptr(name).to_str().ok().and_then(|n| t.tx.get_tx(n)) else { return ERROR };
+        let Some(v) = text(name).and_then(|n| t.tx.get_tx(n)) else { return ERROR };
+        if buf.is_null() {
+            return ERROR;
+        }
         let n = v.len().min(len);
         std::ptr::copy_nonoverlapping(v.as_ptr(), buf, n);
         n as c_int
@@ -295,13 +317,14 @@ pub unsafe extern "C" fn tf_tx_blocking(t: *mut CTx) -> c_int {
     with(t, |t| (t.tx.mode == Mode::On) as c_int)
 }
 
-/// `would` = 1 asks for the action detection-only mode held back.
+/// `would` = 1 asks for the action detection-only mode held back. A broken
+/// transaction has no verdict.
 /// The url points into the transaction.
 #[no_mangle]
 pub unsafe extern "C" fn tf_tx_verdict(t: *const CTx, would: c_int, out: *mut CVerdict) {
     let none = Str { data: std::ptr::null(), len: 0 };
-    let v = t.as_ref().and_then(|t| if would != 0 { t.tx.would.as_ref() } else { t.tx.verdict.as_ref() });
-    *out = match v {
+    let v = t.as_ref().filter(|t| !t.broken).and_then(|t| if would != 0 { t.tx.would.as_ref() } else { t.tx.verdict.as_ref() });
+    let verdict = match v {
         None => CVerdict { action: 0, status: 0, rule: 0, url: none },
         Some(Verdict { rule, action }) => match action {
             Action::Deny(s) => CVerdict { action: 1, status: *s as c_int, rule: *rule, url: none },
@@ -309,6 +332,7 @@ pub unsafe extern "C" fn tf_tx_verdict(t: *const CTx, would: c_int, out: *mut CV
             Action::Redirect(s, u) => CVerdict { action: 3, status: *s as c_int, rule: *rule, url: Str { data: u.as_ptr(), len: u.len() } },
         },
     };
+    put(out, verdict);
 }
 
 fn escape(out: &mut Vec<u8>, s: &[u8], max: usize) {
@@ -328,9 +352,8 @@ fn escape(out: &mut Vec<u8>, s: &[u8], max: usize) {
 /// Attacker-controlled text is escaped, so it cannot forge or split lines.
 #[no_mangle]
 pub unsafe extern "C" fn tf_tx_log(t: *const CTx, i: usize, buf: *mut u8, len: usize) -> usize {
-    let Some(h) = t.as_ref().and_then(|t| t.tx.hits.get(i)) else { return 0 };
+    let Some(h) = t.as_ref().filter(|t| !t.broken).and_then(|t| t.tx.hits.get(i)) else { return 0 };
     let made = catch_unwind(AssertUnwindSafe(|| {
-        const NAMES: [&str; 8] = ["EMERGENCY", "ALERT", "CRITICAL", "ERROR", "WARNING", "NOTICE", "INFO", "DEBUG"];
         let mut o = format!("{} [phase \"{}\"] [id \"{}\"] [msg \"", if h.blocked { "Access denied." } else { "Warning." }, h.phase, h.rule).into_bytes();
         escape(&mut o, &h.msg, 300);
         o.extend_from_slice(b"\"] [data \"");
@@ -339,12 +362,81 @@ pub unsafe extern "C" fn tf_tx_log(t: *const CTx, i: usize, buf: *mut u8, len: u
         escape(&mut o, &h.var, 100);
         o.extend_from_slice(b"\"]");
         if let Some(s) = h.severity {
-            o.extend_from_slice(format!(" [severity \"{}\"]", NAMES[s as usize & 7]).as_bytes());
+            o.extend_from_slice(format!(" [severity \"{}\"]", SEVERITIES[s as usize & 7]).as_bytes());
         }
         o
     }));
     let Ok(o) = made else { return 0 };
+    if buf.is_null() {
+        return 0;
+    }
     let n = o.len().min(len);
     std::ptr::copy_nonoverlapping(o.as_ptr(), buf, n);
     n
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ptr::{null, null_mut};
+
+    fn s(t: &str) -> Str {
+        Str { data: t.as_ptr(), len: t.len() }
+    }
+
+    #[test]
+    fn null_pointers_are_errors_not_crashes() {
+        let mut err = [0 as c_char; 64];
+        let (e, n) = (err.as_mut_ptr(), err.len());
+        // SAFETY: the only pointers that are not null belong to this function.
+        unsafe {
+            assert_eq!(tf_rules_add_text(null_mut(), s("SecRuleEngine On"), e, n), ERROR);
+            assert_eq!(text(e), Some("no rules object"));
+            let r = tf_rules_new();
+            assert_eq!(tf_rules_add_file(r, null(), e, n), ERROR);
+            assert_eq!(tf_rules_agents(r, null(), null_mut(), 0), ERROR);
+            assert!(tf_tx_new(r, 2).is_null());
+            assert_eq!(tf_rules_add_text(r, s("SecRuleEngine On"), e, n), OK);
+            assert_eq!(tf_rules_finish(r, e, n), OK);
+            assert!(tf_rules_body_limit(r, null_mut()) > 0 && tf_rules_response_limit(r, null_mut()) > 0);
+            assert_eq!((tf_rules_count(null()), tf_rules_warning(null(), 0, e, n), tf_rules_body_limit(null(), null_mut())), (0, 0, 0));
+            assert!(tf_tx_new(null(), 2).is_null());
+
+            let t = tf_tx_new(r, 2);
+            assert_eq!(tf_tx_set(t, null(), s("x")), ERROR);
+            assert_eq!(tf_tx_set(t, c"a".as_ptr(), s("x")), OK);
+            assert_eq!(tf_tx_get(t, c"a".as_ptr(), null_mut(), 9), ERROR);
+            tf_tx_verdict(t, 0, null_mut());
+            tf_tx_verdict(null(), 0, null_mut());
+            assert_eq!(tf_tx_phase(null_mut(), 1), ERROR);
+            tf_tx_free(t);
+            tf_rules_free(r);
+        }
+    }
+
+    #[test]
+    fn a_broken_transaction_says_nothing() {
+        // SAFETY: as above.
+        unsafe {
+            let r = tf_rules_new();
+            let rules = "SecRuleEngine On\nSecRule REQUEST_URI \"@contains x\" \"id:1,phase:1,deny,log\"";
+            assert_eq!(tf_rules_add_text(r, s(rules), null_mut(), 0), OK);
+            assert_eq!(tf_rules_finish(r, null_mut(), 0), OK);
+            let t = tf_tx_new(r, 2);
+            tf_tx_request_line(t, s("GET"), s("/x"), s("HTTP/1.1"), s("GET /x HTTP/1.1"));
+            assert_eq!(tf_tx_phase(t, 1), STOP);
+            let (mut v, mut buf) = (std::mem::zeroed::<CVerdict>(), [0u8; 500]);
+            tf_tx_verdict(t, 0, &mut v);
+            assert_eq!((v.action, v.rule), (1, 1));
+            assert!(tf_tx_log(t, 0, buf.as_mut_ptr(), buf.len()) > 0);
+
+            assert_eq!(with(t, |_| panic!("on purpose")), ERROR);
+            assert_eq!(tf_tx_phase(t, 1), ERROR);
+            tf_tx_verdict(t, 0, &mut v);
+            assert_eq!(v.action, 0);
+            assert_eq!(tf_tx_log(t, 0, buf.as_mut_ptr(), buf.len()), 0);
+            tf_tx_free(t);
+            tf_rules_free(r);
+        }
+    }
 }

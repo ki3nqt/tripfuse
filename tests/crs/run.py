@@ -143,7 +143,10 @@ class Log:
         send(f"GET / HTTP/1.1\r\nHost: localhost\r\nX-Ftw-Marker: m{self.n}x\r\nConnection: close\r\n\r\n".encode())
         text, end = b"", time.time() + 5
         while mark not in text and time.time() < end:
-            text += self.file.read()
+            more = self.file.read()
+            text += more
+            if not more:
+                time.sleep(0.0005)
         return text.split(mark)[0]
 
 
@@ -237,7 +240,7 @@ def run(a, logs, nginx):
         new, fixed = sorted(set(failed) - known), sorted(known & set(results) - set(failed))
         print("new failures:", new, "\nno longer failing:", fixed)
         return 1 if new else 0
-    return 0
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

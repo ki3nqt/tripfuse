@@ -347,6 +347,21 @@ class ReviewFindings(Base):
             self.canary("alice", at=self.now - late)
         self.assertIn(("actor:alice", "require_step_up_auth"), self.act.in_force)
 
+    def test_release_does_not_reopen_what_was_just_reverted(self):
+        self.start()
+        self.canary()
+        lease = self.store.rows()[0]
+        rows = self.store.rows
+
+        def revert_meanwhile(where="1", args=()):
+            found = rows(where, args)
+            self.store.rows = rows
+            self.store.db.execute("UPDATE leases SET state='REVERTED' WHERE id=?", (lease["id"],))
+            return found
+        self.store.rows = revert_meanwhile
+        self.assertEqual(self.store.release("id=?", (lease["id"],), "tester"), [])
+        self.assertEqual(rows("id=?", (lease["id"],))[0]["state"], "REVERTED")
+
     def test_release_while_the_actuator_is_working_is_not_reported_as_contained(self):
         self.start()
         self.act.apply = lambda lease: self.store.release("id=?", (lease["id"],), "tester")

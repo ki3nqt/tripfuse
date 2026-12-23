@@ -50,7 +50,7 @@ Versions, method and limits of this comparison: [docs/benchmarks.md](docs/benchm
 
 ## Build
 
-Needs Rust 1.82+, a C compiler, PCRE2, zlib and OpenSSL. For post-quantum key exchange OpenSSL must be 3.5 or later.
+Needs Rust 1.85+, a C compiler, PCRE2, zlib and OpenSSL. For post-quantum key exchange OpenSSL must be 3.5 or later.
 
 ```bash
 git clone https://github.com/ki3nqt/tripfuse
