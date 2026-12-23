@@ -83,6 +83,9 @@ pub struct Tx {
     pub resp_access: bool,
     remote: Option<IpAddr>,
     content_type: Vec<u8>,
+    /// How many Content-Type headers there were.
+    content_types: usize,
+    body_failed: bool,
     resp_type: Vec<u8>,
     /// Time spent per rule, for examples/profile.rs.
     #[cfg(feature = "trace")]
@@ -130,7 +133,7 @@ impl Tx {
             index: HashMap::with_capacity(64), done: vec![], stages: HashMap::new(), unions: HashMap::new(), groups: HashMap::new(), tx: HashMap::with_capacity(64), matched: vec![], mode: mode.unwrap_or(c.mode),
             hits: vec![], verdict: None, would: None, allow_all: false, allow_request: false,
             removed: Default::default(), excluded: vec![], processor: None, force_body: false,
-            body_access: c.body_access, resp_access: c.resp_access, remote: None, content_type: vec![],
+            body_access: c.body_access, resp_access: c.resp_access, remote: None, content_type: vec![], content_types: 0, body_failed: false,
             resp_type: vec![], #[cfg(feature = "trace")] trace: HashMap::new(), rules,
         }
     }
@@ -186,10 +189,18 @@ impl Tx {
         self.set(Var::ReqLine, line);
         self.set(Var::UriRaw, uri);
         // REQUEST_URI leaves out scheme and host; the fragment is never decoded away.
-        let rel = match find(uri, b"://").filter(|n| *n < 8 && !uri.starts_with(b"/")) {
-            Some(n) => uri[n + 3..].iter().position(|b| *b == b'/').map_or(&b"/"[..], |s| &uri[n + 3 + s..]),
-            None => uri,
-        };
+        let scheme = uri.iter().take_while(|b| b.is_ascii_alphanumeric() || b"+-.".contains(b)).count();
+        let mut rel = uri;
+        if scheme > 0 && uri[scheme..].starts_with(b"://") {
+            let rest = &uri[scheme + 3..];
+            rel = &rest[rest.iter().position(|b| b"/?#".contains(b)).unwrap_or(rest.len())..];
+        }
+        // For `GET http://host?a=1` nginx passes on `?a=1`.
+        let rooted;
+        if rel.is_empty() || rel[0] == b'?' {
+            rooted = [b"/", rel].concat();
+            rel = &rooted;
+        }
         self.set(Var::Uri, rel);
         let (path, query) = match rel.iter().position(|b| *b == b'?') {
             Some(i) => (&rel[..i], &rel[i + 1..]),
@@ -215,16 +226,22 @@ impl Tx {
         self.put(Var::ReqHeadersNames, name, name);
         if name.eq_ignore_ascii_case(b"cookie") {
             for c in value.split(|b| *b == b';') {
-                let c = transform::trim(c, true, false);
+                let c = transform::trim(c, true, true);
                 if c.is_empty() {
                     continue;
                 }
-                let i = c.iter().position(|b| *b == b'=').unwrap_or(c.len());
-                self.put(Var::Cookies, &c[..i], c.get(i + 1..).unwrap_or(b""));
-                self.put(Var::CookiesNames, &c[..i], &c[..i]);
+                // Without `=`, browsers and Python take the text for the value of
+                // a cookie without a name, others for a name. Rules see both.
+                let (name, value) = match c.iter().position(|b| *b == b'=') {
+                    Some(i) => (transform::trim(&c[..i], true, true), transform::trim(&c[i + 1..], true, true)),
+                    None => (c, c),
+                };
+                self.put(Var::Cookies, name, value);
+                self.put(Var::CookiesNames, name, name);
             }
         } else if name.eq_ignore_ascii_case(b"content-type") {
-            self.content_type = value.to_vec();
+            self.content_types += 1;
+            self.content_type = transform::trim(value, true, true).to_vec();
         }
     }
 
@@ -242,6 +259,7 @@ impl Tx {
     }
 
     fn body_error(&mut self, msg: &str) {
+        self.body_failed = true;
         for v in [Var::ReqbodyError, Var::ReqbodyProcError] {
             self.set(v, b"1");
         }
@@ -267,6 +285,13 @@ impl Tx {
         if data.is_empty() {
             return;
         }
+        // Which one the application goes by is anyone's guess.
+        if self.content_types > 1 {
+            self.body_error("more than one Content-Type");
+        }
+        if proc.is_some() && !body::charset(&self.content_type).is_ok_and(|c| c.is_none_or(|c| body::ascii_based(&c))) {
+            self.body_error("charset of the body is not supported");
+        }
         let (depth, max) = (self.rules.cfg.json_depth, self.rules.cfg.max_args);
         let name: &[u8] = match proc {
             Some(Processor::Urlencoded) => {
@@ -280,16 +305,13 @@ impl Tx {
                 b"URLENCODED"
             }
             Some(Processor::Multipart) => {
-                match body::multipart(data, &self.content_type) {
+                match body::multipart(data, &self.content_type, max) {
                     Ok(m) => {
-                        if m.fields.len() + m.files.len() > max {
-                            self.body_error("too many parts");
-                        }
-                        for (k, v) in m.fields.iter().take(max) {
+                        for (k, v) in &m.fields {
                             self.arg(true, k, v);
                         }
                         let mut total = 0;
-                        for (k, f, size) in m.files.iter().take(max) {
+                        for (k, f, size) in &m.files {
                             self.put(Var::Files, k, f);
                             self.put(Var::FilesNames, k, k);
                             self.put(Var::MultipartFilename, k, f);
@@ -298,7 +320,7 @@ impl Tx {
                             total += size;
                         }
                         self.set(Var::FilesCombinedSize, total.to_string().as_bytes());
-                        for (k, h) in m.part_headers.iter().take(max * 4) {
+                        for (k, h) in &m.part_headers {
                             self.put(Var::PartHeaders, k, h);
                         }
                         self.set(Var::MultipartStrictError, if m.strict_error { b"1" } else { b"0" });
@@ -333,7 +355,7 @@ impl Tx {
         self.set(Var::ReqbodyProcessor, name);
         // Raw text stays visible where parsing hides something: element names in
         // XML, and everything in a body no parser understood.
-        if self.force_body || matches!(proc, None | Some(Processor::Urlencoded | Processor::Xml)) || self.vars[Var::ReqbodyError as usize].len() > 1 {
+        if self.force_body || matches!(proc, None | Some(Processor::Urlencoded | Processor::Xml)) || self.body_failed {
             self.set(Var::Body, data);
         }
     }
@@ -964,5 +986,64 @@ SecRule TX:s "@eq 10" "id:2,phase:2,pass,log""#;
                 }
             }
         }
+    }
+
+    fn after_request(uri: &[u8], headers: &[(&str, &str)], body: &[u8]) -> Tx {
+        let mut p = Parser::default();
+        p.text("SecRuleEngine On\nSecRequestBodyAccess On", ".".as_ref(), "t").unwrap();
+        let mut t = Tx::new(Rc::new(p.finish().unwrap()), None);
+        t.request_line(b"POST", uri, b"HTTP/1.1", b"");
+        headers.iter().for_each(|(n, v)| t.request_header(n.as_bytes(), v.as_bytes()));
+        t.request_body(body, false);
+        t.run(2);
+        t
+    }
+    fn values(t: &Tx, v: Var) -> Vec<String> {
+        t.vars[v as usize].iter().map(|i| {
+            let v = &t.vals[*i as usize];
+            format!("{}={}", String::from_utf8_lossy(&v.key), String::from_utf8_lossy(&t.texts[v.text as usize].bytes))
+        }).collect()
+    }
+
+    #[test]
+    fn absolute_uri_never_hides_the_query() {
+        for (uri, rel, arg) in [
+            ("/a?u=http://b/c", "/a?u=http://b/c", "u=http://b/c"),
+            ("http://h/a?b=1", "/a?b=1", "b=1"),
+            ("http://h?b=1", "/?b=1", "b=1"),
+            ("http://h?b=1&n=/ok", "/?b=1&n=/ok", "b=1"),
+            // What nginx hands over for the two above.
+            ("?b=1", "/?b=1", "b=1"),
+            ("?a=://x/", "/?a=://x/", "a=://x/"),
+            ("?://&a=x", "/?://&a=x", "://="),
+        ] {
+            let t = after_request(uri.as_bytes(), &[], b"");
+            assert_eq!(values(&t, Var::Uri), [format!("={rel}")], "{uri}");
+            assert_eq!(values(&t, Var::ArgsGet)[0], arg, "{uri}");
+        }
+    }
+
+    #[test]
+    fn cookies_are_named_as_applications_name_them() {
+        let t = after_request(b"/", &[("Cookie", "session =x; a= 1 ;alone; =nameless")], b"");
+        assert_eq!(values(&t, Var::Cookies), ["session=x", "a=1", "alone=alone", "=nameless"]);
+    }
+
+    #[test]
+    fn doubtful_content_types_are_body_errors() {
+        let failed = |h: &[(&str, &str)]| values(&after_request(b"/", h, b"{}"), Var::ReqbodyError) == ["=1"];
+        let form = "application/x-www-form-urlencoded";
+        assert!(!failed(&[("Content-Type", form)]));
+        assert!(!failed(&[("Content-Type", "application/x-www-form-urlencoded; charset=\"UTF-8\"")]));
+        assert!(failed(&[("Content-Type", form), ("Content-Type", "text/plain")]));
+        for c in ["utf-7", "utf-16le", "ibm037", "utf-8; charset=utf-7"] {
+            assert!(failed(&[("Content-Type", &format!("{form}; charset={c}"))]), "{c}");
+        }
+    }
+
+    #[test]
+    fn a_body_that_cannot_be_parsed_stays_visible_as_a_whole() {
+        let t = after_request(b"/", &[("Content-Type", "multipart/form-data")], b"some text");
+        assert_eq!(values(&t, Var::Body), ["=some text"]);
     }
 }

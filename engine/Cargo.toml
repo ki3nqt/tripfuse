@@ -16,6 +16,7 @@ base64 = "0.22"
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 libinjectionrs = "0.1.1"
 md-5 = "0.10"
+memchr = "2"
 regex = "1.11"
 regex-syntax = "0.8"
 sha1 = "0.10"

@@ -479,10 +479,7 @@ fn sql_hex_decode(s: &[u8]) -> Vec<u8> {
 }
 
 pub fn find(s: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(0);
-    }
-    s.windows(needle.len()).position(|w| w == needle)
+    memchr::memmem::find(s, needle)
 }
 
 pub fn to_hex(s: &[u8]) -> Vec<u8> {

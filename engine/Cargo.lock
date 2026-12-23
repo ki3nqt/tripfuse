@@ -413,6 +413,7 @@ dependencies = [
  "ed25519-dalek",
  "libinjectionrs",
  "md-5",
+ "memchr",
  "regex",
  "regex-syntax",
  "sha1",

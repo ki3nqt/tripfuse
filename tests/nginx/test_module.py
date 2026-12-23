@@ -162,6 +162,41 @@ class Requests(Base):
         self.assertEqual(self.curl("/goaway"), "200")
         self.assertIn("200 detected 10", self.log("access.log"))
 
+    def raw(self, data):
+        with socket.create_connection(("127.0.0.1", self.port), 10) as s:
+            s.sendall(data)
+            out = b""
+            while part := s.recv(65536):
+                out += part
+        return out
+
+    def test_absolute_uri_without_a_path(self):
+        """nginx passes `?a=1` on for `GET http://host?a=1`."""
+        self.start()
+        for uri in ("http://x?a=attack", "http://x?a=://attack/", "http://x?://&a=attack", "http://x/?a=://attack/", "/?a=://attack/"):
+            out = self.raw(f"GET {uri} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".encode())
+            self.assertIn(b" 403 ", out[:20], uri)
+        self.assertEqual(Backend.seen, [])
+
+    def test_multipart_that_applications_read_differently(self):
+        self.start(rules=BASE + 'SecRule MULTIPART_STRICT_ERROR "!@eq 0" "id:3,phase:2,deny,status:400"\n')
+        file = b'--x\r\nContent-Disposition: form-data; name="f"; filename="a"\r\n\r\n'
+        field = b'\r\nContent-Disposition: form-data; name="q"\r\n\r\nattack\r\n--x--\r\n'
+        for kind, body, want in [
+            ("x", file + b"attack\r\n--x--\r\n", b"200"),
+            ("x", file + b"z\r--x" + field, b"400"),
+            ("x", file + b"z\r\n--xzz" + field, b"400"),
+            ("x", file.replace(b'"a"', b'""') + b"attack\r\n--x--\r\n", b"403"),
+            (' "x"', b"--x" + field, b"400"),
+            ("x,y", b"--x,y" + field.replace(b"--x", b"--x,y"), b"400"),
+        ]:
+            out = self.raw(b"POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: multipart/form-data; boundary=%s\r\nContent-Length: %d\r\n\r\n" % (kind.encode(), len(body)) + body)
+            self.assertEqual(out[9:12], want, body)
+
+    def test_two_content_types(self):
+        self.start()
+        self.assertEqual(self.curl("/", "-H", "Content-Type: application/x-www-form-urlencoded", "-H", "Content-Type: text/plain", "-d", "a=attack"), "400")
+
     def test_bodies(self):
         self.start()
         self.assertEqual(self.curl("/", "-d", "a=1&b=att%61ck"), "403")
