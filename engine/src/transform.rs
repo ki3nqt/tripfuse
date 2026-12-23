@@ -545,12 +545,13 @@ pub fn apply(t: T, s: &[u8]) -> Option<Vec<u8>> {
         }
         T::RemoveWhitespace => {
             let mut out = Vec::with_capacity(s.len());
-            for chunk in s.split(|b| is_space(*b)) {
-                out.extend_from_slice(chunk);
-            }
-            // UTF-8 no-break space
-            while let Some(i) = find(&out, b"\xc2\xa0") {
-                out.drain(i..i + 2);
+            for &b in s.iter().filter(|b| !is_space(**b)) {
+                // UTF-8 no-break space, also one that only forms by removal
+                if b == 0xa0 && out.last() == Some(&0xc2) {
+                    out.pop();
+                } else {
+                    out.push(b);
+                }
             }
             out
         }
@@ -657,6 +658,42 @@ mod tests {
             for t in all {
                 apply(t, &s);
             }
+        }
+    }
+
+    /// One request must not keep a worker busy: every transformation has to be
+    /// linear, whatever it is fed. A quadratic one takes minutes here.
+    #[test]
+    fn every_transformation_is_linear() {
+        const N: usize = 256 * 1024;
+        let all = [
+            T::Lowercase, T::Uppercase, T::UrlDecode, T::UrlDecodeUni, T::HtmlEntityDecode, T::JsDecode, T::CssDecode,
+            T::Utf8ToUnicode, T::RemoveNulls, T::ReplaceNulls, T::RemoveWhitespace, T::CompressWhitespace,
+            T::ReplaceComments, T::RemoveComments, T::RemoveCommentsChar, T::CmdLine, T::NormalizePath,
+            T::NormalizePathWin, T::EscapeSeqDecode, T::HexEncode, T::HexDecode, T::SqlHexDecode, T::Base64Decode,
+            T::Base64DecodeExt, T::Base64Encode, T::Length, T::Sha1, T::Md5, T::Trim, T::TrimLeft, T::TrimRight, T::UrlEncode,
+        ];
+        let units: [&[u8]; 28] = [
+            b"a", b" ", b"\0", b"\xc2\xa0", b"\xc2", b"&", b"&#", b"&amp;", b"%", b"%u", b"%25", b"\\", b"\\x", b"\\\n", b"/*", b"*/",
+            b"/*/", b"--", b"<!--", b"#", b"/", b"../", b"./", b"a/../", b"\"", b"'", b"0x", b"0x1",
+        ];
+        for t in all {
+            for u in units {
+                for lead in [&b""[..], &b"a".repeat(N / 2)] {
+                    let s = [lead, &u.repeat((N - lead.len()) / u.len())].concat();
+                    let start = std::time::Instant::now();
+                    apply(t, &s);
+                    let took = start.elapsed();
+                    assert!(took.as_millis() < 1500, "{t:?} on {:?}: {took:?}", String::from_utf8_lossy(u));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_break_spaces_go_even_when_removal_joins_new_ones() {
+        for (i, want) in [(&b"\xc2\xc2\xa0\xa0x"[..], &b"x"[..]), (b"\xc2 \xa0x", b"x"), (b"a\xa0\xc2b", b"a\xa0\xc2b")] {
+            assert_eq!(apply(T::RemoveWhitespace, i).unwrap_or_else(|| i.to_vec()), want);
         }
     }
 }

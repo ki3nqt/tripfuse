@@ -13,6 +13,12 @@ use std::collections::BTreeMap;
 
 const B64: GeneralPurpose = STANDARD;
 
+/// Real signatures use a handful of each. The limits bound the work done for a
+/// client that has not proved anything yet.
+const MAX_MEMBERS: usize = 128;
+const MAX_COMPONENTS: usize = 32;
+const MAX_PARAMS: usize = 16;
+
 #[derive(Debug, PartialEq, Clone)]
 pub enum Agent {
     /// No Web Bot Auth signature. Says nothing about whether this is a bot.
@@ -198,7 +204,7 @@ fn dictionary(s: &str) -> Option<Vec<(String, String)>> {
     let mut add = |part: &str| -> Option<()> {
         let (k, v) = part.trim_matches([' ', '\t']).split_once('=')?;
         if k.is_empty() || !k.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_-.*".contains(&c))
-            || out.iter().any(|(o, _): &(String, String)| o == k)
+            || out.len() >= MAX_MEMBERS || out.iter().any(|(o, _): &(String, String)| o == k)
         {
             return None;
         }
@@ -243,7 +249,7 @@ impl Params {
                 Some((n, p)) => (n, Some(unquote(p.strip_prefix("key=")?)?)),
             };
             let name = unquote(name)?;
-            if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            if components.len() >= MAX_COMPONENTS || name.bytes().any(|b| b.is_ascii_uppercase()) {
                 return None;
             }
             components.push((name, key));
@@ -260,7 +266,7 @@ impl Params {
         });
         for p in parts.skip(1) {
             let (k, v) = p.trim_start_matches(' ').split_once('=')?;
-            if out.iter().any(|o| o.0 == k) {
+            if out.len() >= MAX_PARAMS || out.iter().any(|o| o.0 == k) {
                 return None;
             }
             out.push((k.to_string(), v.to_string()));
@@ -356,5 +362,18 @@ mod tests {
         reg.max_lifetime = i64::MAX;
         assert_eq!(run(&reg, "example.com", input, &agent, sig, NOW), Agent::Verified(url.into()));
         assert!(matches!(run(&reg, "example.org", input, &agent, sig, NOW), Agent::Invalid(_)));
+    }
+
+    /// Anyone can name a registered agent, so all of this runs before the
+    /// signature proves anything.
+    #[test]
+    fn oversized_signature_headers_are_refused_early() {
+        let list = |n: usize, f: &dyn Fn(usize) -> String| (0..n).map(f).collect::<Vec<_>>();
+        assert!(dictionary(&list(MAX_MEMBERS, &|i| format!("a{i}=1")).join(",")).is_some());
+        assert!(dictionary(&list(MAX_MEMBERS + 1, &|i| format!("a{i}=1")).join(",")).is_none());
+        let input = |n| format!("({})", list(n, &|i| format!("\"x\";key=\"a{i}\"")).join(" "));
+        assert!(Params::parse(&input(MAX_COMPONENTS)).is_some());
+        assert!(Params::parse(&input(MAX_COMPONENTS + 1)).is_none());
+        assert!(Params::parse(&format!("(){}", list(MAX_PARAMS + 1, &|i| format!(";p{i}=1")).concat())).is_none());
     }
 }

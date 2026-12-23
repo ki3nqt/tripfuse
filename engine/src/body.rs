@@ -236,10 +236,16 @@ impl<'a> Lines<'a> {
     }
 }
 
+/// Average length a flattened JSON name may have when a body uses every value
+/// it is allowed.
+const NAME_BYTES_PER_ITEM: usize = 256;
+/// Total length of names that is fine for any body, however short.
+const FREE_NAME_BYTES: usize = 65_536;
+
 /// Flattens JSON. Written by hand because ordinary parsers drop duplicate keys,
 /// and the application might use the value that was dropped.
 pub fn json(s: &[u8], max_depth: usize, max_items: usize) -> Result<Vec<Pair>, &'static str> {
-    let mut p = Json { s, i: 0, out: Vec::new(), max_depth, max_items };
+    let mut p = Json { s, i: 0, out: Vec::new(), names: 0, max_depth, max_items };
     p.ws();
     if p.i == s.len() {
         return Ok(vec![]);
@@ -252,7 +258,7 @@ pub fn json(s: &[u8], max_depth: usize, max_items: usize) -> Result<Vec<Pair>, &
     Ok(p.out)
 }
 
-struct Json<'a> { s: &'a [u8], i: usize, out: Vec<Pair>, max_depth: usize, max_items: usize }
+struct Json<'a> { s: &'a [u8], i: usize, out: Vec<Pair>, names: usize, max_depth: usize, max_items: usize }
 impl Json<'_> {
     fn ws(&mut self) {
         while matches!(self.s.get(self.i), Some(b' ' | b'\t' | b'\n' | b'\r')) {
@@ -262,6 +268,13 @@ impl Json<'_> {
     fn push(&mut self, path: &[u8], v: Vec<u8>) -> Result<(), &'static str> {
         if self.out.len() >= self.max_items {
             return Err("json: too many values");
+        }
+        // Each value repeats the names of everything around it, so a short body
+        // could otherwise turn into gigabytes of names to inspect.
+        self.names += path.len();
+        let by_count = (self.max_items * NAME_BYTES_PER_ITEM).max(FREE_NAME_BYTES);
+        if self.names > by_count.min(FREE_NAME_BYTES + 4 * self.s.len()) {
+            return Err("json: names are too long");
         }
         self.out.push((path.to_vec(), v));
         Ok(())
@@ -572,5 +585,16 @@ mod tests {
         for bad in [&b"<!DOCTYPE r [<!ENTITY e 'x'>]><r>&e;</r>"[..], b"<r>&e;</r>", b"<a><b></a></b>", b"<r", b"x"] {
             assert!(xml(bad, 9, 9).is_err());
         }
+    }
+
+    /// Every value repeats the names of all objects around it.
+    #[test]
+    fn json_names_cannot_outgrow_the_body() {
+        let doc = |name: usize, n: usize| format!("{{\"{}\":[{}1]}}", "a".repeat(name), "1,".repeat(n - 1)).into_bytes();
+        assert!(json(&doc(120_000, 900), 64, 1000).is_err());
+        assert!(json(&doc(1_000, 900), 64, 1000).is_err());
+        assert!(json(&doc(230, 900), 64, 1000).is_err(), "2 kB must not become 200 kB");
+        assert!(json(&doc(60, 900), 64, 1000).is_ok());
+        assert!(json(&doc(20_000, 2), 64, 1000).is_ok());
     }
 }
