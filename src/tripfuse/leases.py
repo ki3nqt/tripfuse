@@ -80,7 +80,7 @@ class LeaseStore:
         except OSError:
             pass
 
-    def grant(self, subject: str, step: int, action: str, pool: str, reason: str) -> dict:
+    def grant(self, subject: str, step: int, action: str, pool: str, reason: str, when: float) -> dict:
         now = self.clock()
         # If an earlier revert of the same action is still being retried, take that
         # lease over. Two leases for one action could undo each other.
@@ -90,7 +90,7 @@ class LeaseStore:
                                         "mode": self.mode}
         values = dict(step=step, pool=pool, state="PENDING", reason=reason, created_at=now,
                       expires_at=now + self.cfg.lease.ttl, hard_expires_at=now + self.cfg.lease.max_ttl,
-                      last_evidence=now, attempts=0, retry_at=0.0, last_error="")
+                      last_evidence=min(when, now), attempts=0, retry_at=0.0, last_error="")
         # Logged first: if it cannot be recorded, it does not happen.
         self._log("contain", lease, step=step, pool=pool, reason=reason,
                   expires_at=values["expires_at"])
@@ -109,12 +109,13 @@ class LeaseStore:
                 return lease
         # Conditional: a person may have released it while the actuator was working.
         self.db.execute("UPDATE leases SET state='ACTIVE' WHERE id=? AND state='PENDING'", (lease["id"],))
-        lease["state"] = "ACTIVE"
-        return lease
+        return self.rows("id=?", (lease["id"],))[0]
 
-    def touch(self, subject: str) -> None:
-        self.db.execute("UPDATE leases SET last_evidence=? WHERE subject=? AND mode=? AND state='ACTIVE'",
-                        (self.clock(), subject, self.mode))
+    def touch(self, subject: str, when: float) -> None:
+        """Fresh means when it happened, not when a slow log pipeline delivered it."""
+        self.db.execute("UPDATE leases SET last_evidence=MAX(last_evidence, ?) "
+                        "WHERE subject=? AND mode=? AND state='ACTIVE'",
+                        (min(when, self.clock()), subject, self.mode))
 
     def release(self, where: str, args: tuple, by: str) -> list[dict]:
         """A person ends leases early; the subject is then left alone for a while."""

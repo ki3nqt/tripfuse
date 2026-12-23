@@ -80,7 +80,7 @@ tripfuse sends `apply` and `revert` requests, and your receiver translates them 
 - **Decoy budget.** An attacker holding many accounts can still use it up by touching decoys with each one.
 - **Audit truncation.** Removing records from the end is only detectable if you keep the head hash elsewhere (`verify --expect-head`).
 - **Restarts.** Scores are kept in memory and the input is followed from its end, so events written while tripfuse is down are missed unless you use `--from-start`.
-- **Scale.** One process, about 9,000 events per second in a synthetic test. Feed it detections and filtered activity, not raw logs.
+- **Scale.** One process. In synthetic tests, about 15,000 events per second spread over many subjects, but under 1,000 when they all belong to one very busy subject and arrive out of order. Feed it detections and filtered activity, not raw logs.
 
 ## Related projects
 

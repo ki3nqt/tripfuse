@@ -1,6 +1,7 @@
 """Sliding-window scoring on two axes: who acted, and where."""
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right, insort
 from dataclasses import dataclass
 
 from .config import Scoring
@@ -28,52 +29,64 @@ class Score:
 
 
 class Scorer:
-    def __init__(self, cfg: Scoring):
+    def __init__(self, cfg: Scoring, max_delay: float = 960):
         self.cfg = cfg
-        # subject -> {(second, action, tactic, canary, target): first time seen}
-        # Collapsing repeats per second bounds memory without letting a flood of
-        # identical events evict earlier evidence.
-        self._seen: dict[tuple[str, str], dict[tuple, float]] = {}
+        # Evidence is kept for as long as a late event may still need it.
+        self.horizon = cfg.window + max_delay
+        # subject -> (signatures seen, rows sorted by time). Repeats within a second
+        # collapse, which bounds memory without letting a flood evict evidence.
+        self._seen: dict[tuple[str, str], tuple[set, list[tuple]]] = {}
         self._since_prune = 0
 
     def add(self, ev: Event) -> list[Score]:
         self._since_prune += 1
         if self._since_prune >= 5000:
-            self._prune(ev.time)
+            self._since_prune = 0
+            floor = ev.time - self.horizon
+            self._seen = {k: v for k, v in self._seen.items() if v[1][-1][0] >= floor}
         return [self._axis("actor", ev.actor, ev), self._axis("host", ev.host, ev)]
 
-    def _prune(self, now: float) -> None:
-        self._since_prune = 0
-        floor = now - 2 * self.cfg.window
-        for key in [k for k, v in self._seen.items() if max(v.values()) < floor]:
-            del self._seen[key]
-
     def _axis(self, kind: str, name: str, ev: Event) -> Score:
-        seen = self._seen.setdefault((kind, name), {})
-        signature = (int(ev.time), ev.action, ev.tactic, ev.canary, ev.target if ev.canary else "")
-        seen[signature] = min(ev.time, seen.get(signature, ev.time))
-        newest = max(seen.values())
-        floor = newest - 2 * self.cfg.window
-        if len(seen) > 64:
-            for old in [k for k, t in seen.items() if t < floor]:
-                del seen[old]
-        rows = sorted(((t, k[1], k[2], k[3], k[4]) for k, t in seen.items()),
-                      key=lambda r: (r[0], STAGE.get(r[2], -1)))
-        # A late event can complete a sequence whose end was already seen, so
-        # score every window that contains it and keep the strongest.
-        ends = {ev.time} | {r[0] for r in rows if ev.time < r[0] <= ev.time + self.cfg.window}
-        best = None
-        for end in ends:
-            window = [r for r in rows if end - self.cfg.window <= r[0] <= end]
-            score = self._score(kind, name, window)
-            if best is None or score.total > best.total:
+        window = self.cfg.window
+        signatures, rows = self._seen.setdefault((kind, name), (set(), []))
+        row = (ev.time, STAGE.get(ev.tactic, -1), ev.action, ev.canary, ev.target if ev.canary else "")
+        signature = (int(ev.time), *row[1:])
+        if signature not in signatures:
+            signatures.add(signature)
+            insort(rows, row)
+        stale = bisect_left(rows, (rows[-1][0] - self.horizon,))
+        if stale > 256:  # in batches, so the cost per event stays small
+            for old in rows[:stale]:
+                signatures.discard((int(old[0]), *old[1:]))
+            del rows[:stale]
+        near = rows[bisect_left(rows, (ev.time - window,)):bisect_right(rows, (ev.time + window, 99))]
+        # `near` spans every window that contains this event, and more evidence never
+        # lowers a score, so this is an upper bound. Usually it settles the matter.
+        best = self._score(kind, name, near)
+        if near[-1][0] <= ev.time or best.total < self.cfg.alert_at:
+            return best
+        # A late event can complete a sequence whose end was already seen. Try the
+        # windows that contain it, one per second, until one reaches the bound.
+        bound, best = self._rank(best), None
+        ends = {int(r[0]): r[0] for r in near if r[0] > ev.time}
+        for end in (ev.time, *ends.values()):
+            first = bisect_left(near, (end - window,))
+            last = bisect_right(near, (end, 99))
+            score = self._score(kind, name, near[first:last])
+            if best is None or self._rank(score) > self._rank(best):
                 best = score
+                if self._rank(best) == bound:
+                    break
         return best
+
+    def _rank(self, score: Score) -> tuple:
+        """Containment backed by a decoy wins, so that it draws on the decoy budget."""
+        return (score.canary > 0 and score.total >= self.cfg.contain_at, score.total, score.canary)
 
     def _score(self, kind: str, name: str, rows: list[tuple]) -> Score:
         cfg, reasons = self.cfg, []
 
-        decoys = sorted({r[4] or r[1] for r in rows if r[3]})
+        decoys = sorted({r[4] or r[2] for r in rows if r[3]})
         canary = 0
         if decoys:
             canary = cfg.canary_actor if kind == "actor" else cfg.canary_host
@@ -82,9 +95,9 @@ class Scorer:
         # Tempo counts *different* actions, so a fast but repetitive job is quiet.
         distinct, counts, left = 0, {}, 0
         for right in rows:
-            counts[right[1]] = counts.get(right[1], 0) + 1
+            counts[right[2]] = counts.get(right[2], 0) + 1
             while right[0] - rows[left][0] > cfg.burst:
-                old = rows[left][1]
+                old = rows[left][2]
                 counts[old] -= 1
                 if not counts[old]:
                     del counts[old]
@@ -97,8 +110,8 @@ class Scorer:
         # Longest run of tactics that moves forward in time and in kill chain.
         chain: dict[int, int] = {}
         for row in rows:
-            if row[2] is not None:
-                stage = STAGE[row[2]]
+            stage = row[1]
+            if stage >= 0:
                 length = 1 + max((n for s, n in chain.items() if s < stage), default=0)
                 chain[stage] = max(length, chain.get(stage, 0))
         depth = max(chain.values(), default=0)

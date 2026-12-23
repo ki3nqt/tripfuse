@@ -18,10 +18,11 @@ from pathlib import Path
 from tripfuse.actuators import Webhook
 from tripfuse.audit import AuditLog, verify
 from tripfuse.cli import follow, main
-from tripfuse.config import ConfigError, from_dict
+from tripfuse.config import ConfigError, Scoring, from_dict
 from tripfuse.engine import Engine
-from tripfuse.events import EventError, parse
+from tripfuse.events import STAGE, TACTICS, Event, EventError, parse
 from tripfuse.leases import LeaseStore
+from tripfuse.scorer import Scorer
 
 T0 = 1_800_000_000.0
 ROOT = Path(__file__).resolve().parent.parent
@@ -332,6 +333,101 @@ class Lifecycle(Base):
         self.now += 1000
         self.store.reconcile()
         self.assertEqual(self.act.in_force, set())
+
+
+class ReviewFindings(Base):
+    """Bugs found in the review of 0.1.0."""
+
+    def test_late_decoy_event_survives_on_a_busy_subject(self):
+        self.start()
+        for _ in range(500):
+            self.now += 1
+            self.send("open_mail", None, "alice")
+        for late in (300, 890):
+            self.canary("alice", at=self.now - late)
+        self.assertIn(("actor:alice", "require_step_up_auth"), self.act.in_force)
+
+    def test_release_while_the_actuator_is_working_is_not_reported_as_contained(self):
+        self.start()
+        self.act.apply = lambda lease: self.store.release("id=?", (lease["id"],), "tester")
+        self.canary()
+        self.assertEqual(self.engine.stats["contained"], 0)
+        self.assertEqual(self.engine.stats["released_while_applying"], 1)
+        self.store.reconcile()
+        self.assertEqual([r["state"] for r in self.store.rows()], ["REVERTED"])
+
+    def test_late_evidence_from_before_the_lease_does_not_extend_it(self):
+        self.start()
+        self.canary()
+        start = self.now
+        self.now = start + 850
+        self.send("scan", "reconnaissance", at=start - 10)
+        self.send("scan", "reconnaissance", at=start + 3)  # after it, but long since quiet
+        self.now = start + 900
+        self.store.reconcile()
+        self.assertEqual(self.act.in_force, set())
+
+    def test_decoy_evidence_keeps_its_budget_whatever_else_scores(self):
+        for offset in range(60):
+            scorer = Scorer(Scoring())
+            base = T0 + offset
+            for at, action, tactic, canary in ((0, "a1", "reconnaissance", False), (1, "a2", "initial-access", False),
+                                               (2, "a3", None, False), (123, "read", None, True),
+                                               (3, "a4", "execution", False)):
+                score = scorer.add(Event(base + at, "dave", "h1", action, tactic, "decoy", canary))[0]
+            self.assertEqual((score.total, score.pool), (70, "canary"))
+
+    def test_blank_line_at_the_end_of_the_audit_log_starts_a_new_chain(self):
+        for _ in range(2):
+            log = AuditLog(self.log, lambda: self.now)
+            log.write("x")
+            log.close()
+            self.assertTrue(verify(self.log).ok)
+            with open(self.log, "ab") as handle:
+                handle.write(b"\n")
+
+    def test_nan_and_infinity_are_config_errors(self):
+        for key in ("max_event_age", "max_clock_skew", "budget_period"):
+            for value in (float("nan"), float("inf")):
+                with self.assertRaises(ConfigError):
+                    from_dict({key: value})
+
+    def test_escalation_stays_in_the_budget_it_started_in(self):
+        self.start(canary_budget={"active": 1, "per_period": 1})
+        self.behave("mule", "m1")
+        self.now += 10
+        self.canary("mule", "m9")
+        self.assertIn(("actor:mule", "suspend_actor"), self.act.in_force)
+        self.canary("real", "h2")
+        self.assertIn(("actor:real", "require_step_up_auth"), self.act.in_force)
+
+
+    def test_arrival_order_does_not_change_the_outcome(self):
+        """Compare with scoring every window of the complete history by brute force."""
+        rng = random.Random(7)
+        for _ in range(150):
+            cfg, events = Scoring(window=30, burst=5), []
+            for _ in range(rng.randrange(4, 30)):
+                events.append(Event(T0 + rng.randrange(80), "a", "h", f"x{rng.randrange(5)}",
+                                    rng.choice((None, *TACTICS[:7])), "decoy", rng.random() < 0.03))
+            scorer = Scorer(cfg)
+            best = max((scorer.add(ev)[0] for ev in rng.sample(events, len(events))), key=scorer._rank)
+            truth = max((scorer._score("actor", "a", sorted(
+                (e.time, STAGE.get(e.tactic, -1), e.action, e.canary, e.target if e.canary else "")
+                for e in events if end - 30 <= e.time <= end)) for end in {e.time for e in events}),
+                key=scorer._rank)
+            if truth.total >= cfg.alert_at:
+                self.assertEqual((best.total, best.pool), (truth.total, truth.pool))
+            else:
+                self.assertLess(best.total, cfg.alert_at)
+
+    def test_shuffled_log_of_a_busy_subject_stays_fast(self):
+        rng, scorer = random.Random(1), Scorer(Scoring())
+        order = sorted(range(1500), key=lambda i: i / 10 + rng.random() * 20)
+        began = time.perf_counter()
+        for i in order:
+            scorer.add(Event(T0 + i / 10, "busy", "h", f"x{i % 5}", (None, "discovery", "execution")[i % 3]))
+        self.assertLess(time.perf_counter() - began, 15)  # was over 30 s; now about 2 s
 
 
 class Audit(Base):

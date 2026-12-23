@@ -14,7 +14,7 @@ REPEAT = 60  # seconds before the same finding about the same subject is logged 
 class Engine:
     def __init__(self, cfg: Config, leases: LeaseStore, audit, clock, notify=lambda kind, detail: None):
         self.cfg, self.leases, self.audit, self.clock, self.notify = cfg, leases, audit, clock, notify
-        self.scorer = Scorer(cfg.scoring)
+        self.scorer = Scorer(cfg.scoring, cfg.max_event_age + cfg.max_clock_skew)
         self.stats: Counter = Counter()
         self._logged: dict[tuple[str, str], tuple[float, int]] = {}
         leases.recover()
@@ -53,13 +53,13 @@ class Engine:
         if self.leases.held_by_human(subject):
             return self._finding("not_contained_human_release", score)
 
-        step, held = 0, self.leases.active(subject)
+        step, pool, held = 0, score.pool, self.leases.active(subject)
         if held:
             if not (ev.canary or ev.tactic):
                 return  # ordinary activity neither prolongs nor escalates a lease
-            self.leases.touch(subject)
+            self.leases.touch(subject, ev.time)
             latest = max(held, key=lambda lease: lease["step"])
-            step = latest["step"] + 1
+            step, pool = latest["step"] + 1, latest["pool"]  # one subject uses one budget
             settled = latest["created_at"] + self.cfg.lease.escalate_after
             if step >= len(self.cfg.steps(score.kind)) or min(ev.time, self.clock()) <= settled:
                 return
@@ -68,12 +68,14 @@ class Engine:
 
         action = self.cfg.steps(score.kind)[step]
         try:
-            lease = self.leases.grant(subject, step, action, score.pool, "; ".join(score.reasons))
+            lease = self.leases.grant(subject, step, action, pool, "; ".join(score.reasons),
+                                      ev.time)
         except OSError as exc:
             self.stats["audit_unavailable"] += 1
             self.notify("not_contained_audit_unavailable", {"subject": subject, "error": str(exc)})
             return
-        kind = "contained" if lease["state"] == "ACTIVE" else "contain_failed"
+        kind = ("contained" if lease["state"] == "ACTIVE" else
+                "released_while_applying" if self.leases.held_by_human(subject) else "contain_failed")
         self.stats[kind] += 1
         self.notify(kind, {"subject": subject, "action": action, "mode": lease["mode"],
                            "score": score.total, "reasons": list(score.reasons), "lease": lease["id"]})

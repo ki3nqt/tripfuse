@@ -59,7 +59,7 @@ class AuditLog:
             while True:
                 handle.seek(max(0, size - step))
                 data = handle.read()
-                cut = data.rstrip(b"\n").rfind(b"\n")
+                cut = data.rfind(b"\n", 0, -1)  # a blank last line counts as damage
                 if cut >= 0:
                     return data[cut + 1:]
                 if step >= size:

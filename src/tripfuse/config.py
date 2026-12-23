@@ -99,7 +99,7 @@ def from_dict(raw: dict) -> Config:
     if not isinstance(out.get("webhook_url", ""), str):
         raise ConfigError("webhook_url must be a string")
     for key in ("max_event_age", "max_clock_skew", "budget_period"):
-        if key in out and (isinstance(out[key], bool) or not isinstance(out[key], (int, float)) or out[key] < 0):
+        if key in out and (isinstance(out[key], bool) or not isinstance(out[key], (int, float)) or not 0 <= out[key] < 1e9):
             raise ConfigError(f"{key} must be a non-negative number")
     out["allowlist"] = tuple(p.casefold() for p in out.get("allowlist", ()))
     for pattern in out["allowlist"]:

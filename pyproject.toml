@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tripfuse"
-version = "0.1.0"
+version = "0.1.1"
 description = "Bounded, self-reverting containment for attacks that move at machine speed"
 readme = "README.md"
 requires-python = ">=3.11"
