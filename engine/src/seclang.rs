@@ -1,0 +1,978 @@
+//! SecLang parser and rule compiler.
+//!
+//! Anything the engine does not implement is a load error. A rule that is
+//! silently ignored is a hole nobody knows about.
+
+use crate::prefilter::required_literals;
+use crate::transform::{self, T};
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, AhoCorasickKind, MatchKind};
+use regex::bytes::{Regex, RegexBuilder};
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+
+pub type Error = String;
+
+macro_rules! vars {
+    ($($id:ident = $name:literal),* $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        #[repr(usize)]
+        pub enum Var { $($id),* }
+        pub const VAR_COUNT: usize = [$($name),*].len();
+        fn var_by_name(n: &str) -> Option<Var> { match n { $($name => Some(Var::$id),)* _ => None } }
+        impl Var { pub fn name(self) -> &'static str { match self { $(Var::$id => $name),* } } }
+    };
+}
+vars! {
+    Args = "ARGS", ArgsNames = "ARGS_NAMES", ArgsGet = "ARGS_GET", ArgsGetNames = "ARGS_GET_NAMES",
+    ArgsPost = "ARGS_POST", ArgsPostNames = "ARGS_POST_NAMES", ArgsCombinedSize = "ARGS_COMBINED_SIZE",
+    Cookies = "REQUEST_COOKIES", CookiesNames = "REQUEST_COOKIES_NAMES",
+    ReqHeaders = "REQUEST_HEADERS", ReqHeadersNames = "REQUEST_HEADERS_NAMES",
+    ReqLine = "REQUEST_LINE", Method = "REQUEST_METHOD", Protocol = "REQUEST_PROTOCOL",
+    Uri = "REQUEST_URI", UriRaw = "REQUEST_URI_RAW", Filename = "REQUEST_FILENAME",
+    Basename = "REQUEST_BASENAME", Query = "QUERY_STRING", PathInfo = "PATH_INFO",
+    Body = "REQUEST_BODY", BodyLength = "REQUEST_BODY_LENGTH",
+    Files = "FILES", FilesNames = "FILES_NAMES", FilesSizes = "FILES_SIZES",
+    FilesCombinedSize = "FILES_COMBINED_SIZE", PartHeaders = "MULTIPART_PART_HEADERS",
+    MultipartFilename = "MULTIPART_FILENAME", MultipartName = "MULTIPART_NAME",
+    MultipartStrictError = "MULTIPART_STRICT_ERROR", MultipartUnmatched = "MULTIPART_UNMATCHED_BOUNDARY",
+    Xml = "XML", ReqbodyProcessor = "REQBODY_PROCESSOR", ReqbodyError = "REQBODY_ERROR",
+    ReqbodyErrorMsg = "REQBODY_ERROR_MSG", ReqbodyProcError = "REQBODY_PROCESSOR_ERROR",
+    ReqbodyProcErrorMsg = "REQBODY_PROCESSOR_ERROR_MSG", InboundOverflow = "INBOUND_DATA_ERROR",
+    OutboundOverflow = "OUTBOUND_DATA_ERROR",
+    RespBody = "RESPONSE_BODY", RespStatus = "RESPONSE_STATUS", RespHeaders = "RESPONSE_HEADERS",
+    RespHeadersNames = "RESPONSE_HEADERS_NAMES", RespContentType = "RESPONSE_CONTENT_TYPE",
+    RespContentLength = "RESPONSE_CONTENT_LENGTH", RespProtocol = "RESPONSE_PROTOCOL",
+    RemoteAddr = "REMOTE_ADDR", RemotePort = "REMOTE_PORT", ServerName = "SERVER_NAME",
+    ServerPort = "SERVER_PORT", UniqueId = "UNIQUE_ID",
+    // Evaluated on the fly, never cached:
+    Tx = "TX", MatchedVar = "MATCHED_VAR", MatchedVarName = "MATCHED_VAR_NAME",
+    MatchedVars = "MATCHED_VARS", MatchedVarsNames = "MATCHED_VARS_NAMES",
+}
+impl Var {
+    pub fn dynamic(self) -> bool {
+        self as usize >= Var::Tx as usize
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Sel {
+    All,
+    Key(Vec<u8>),
+    Re(Regex),
+}
+impl Sel {
+    pub fn matches(&self, key: &[u8]) -> bool {
+        match self {
+            Sel::All => true,
+            Sel::Key(k) => k.eq_ignore_ascii_case(key),
+            Sel::Re(r) => r.is_match(key),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Target {
+    pub var: Var,
+    pub sel: Sel,
+    pub count: bool,
+    pub exclude: bool,
+}
+
+/// Text with %{macros}, split once at load time.
+#[derive(Clone, Debug, Default)]
+pub struct Macro(pub Vec<Piece>);
+#[derive(Clone, Debug)]
+pub enum Piece {
+    Text(Vec<u8>),
+    Var(Var, Option<Vec<u8>>),
+}
+impl Macro {
+    pub fn literal(&self) -> Option<&[u8]> {
+        match &self.0[..] {
+            [] => Some(b""),
+            [Piece::Text(t)] => Some(t),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum Op {
+    Rx(Regex),
+    /// Lower-case text, compared without case.
+    Str(Vec<u8>),
+    Pm(AhoCorasick, Vec<Vec<u8>>),
+    StrEq(Macro),
+    Contains(Macro),
+    ContainsWord(Macro),
+    BeginsWith(Macro),
+    EndsWith(Macro),
+    Within(Macro),
+    Num(Cmp, Macro),
+    ByteRange(Box<[bool; 256]>),
+    UrlEncoding,
+    Utf8,
+    IpMatch(Vec<(IpAddr, u8)>),
+    SqlI,
+    Xss,
+    Always,
+    Never,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Cmp { Eq, Ge, Gt, Le, Lt }
+
+#[derive(Debug, Clone)]
+pub enum SetVar {
+    Set(Macro, Macro),
+    Add(Macro, Macro, i64),
+    Unset(Macro),
+}
+
+#[derive(Debug, Clone)]
+pub enum Ctl {
+    Engine(Mode),
+    /// The rule ids are resolved once all rules are known.
+    Remove(Pick, std::rc::Rc<[u32]>),
+    RemoveTarget(Pick, std::rc::Rc<[u32]>, Target),
+    BodyProcessor(Processor),
+    ForceBody(bool),
+    BodyAccess(bool),
+    RespBodyAccess(bool),
+    Nothing,
+}
+#[derive(Debug, Clone)]
+pub enum Pick {
+    Ids(Vec<(u32, u32)>),
+    Tag(Regex),
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Processor { Urlencoded, Multipart, Json, Xml }
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub enum Mode { On, Detect, #[default] Off }
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Disruptive {
+    None,
+    Block,
+    Deny,
+    Drop,
+    Allow(AllowScope),
+    Redirect(Vec<u8>),
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AllowScope { All, Phase, Request }
+
+#[derive(Debug)]
+pub struct Link {
+    pub targets: Vec<Target>,
+    pub op: Op,
+    pub negate: bool,
+    pub transforms: Vec<T>,
+    pub chain_id: usize,
+    pub multi: bool,
+    pub capture: bool,
+    pub setvars: Vec<SetVar>,
+    pub ctls: Vec<Ctl>,
+    /// Bit in the prefilter, if one applies.
+    pub bit: Option<usize>,
+    pub group: usize,
+    pub(crate) literals: Option<Vec<Vec<u8>>>,
+    /// setvar additions apply once per occurrence, not once per value (NAXSI).
+    pub(crate) count: bool,
+}
+
+#[derive(Debug)]
+pub struct Rule {
+    pub id: u32,
+    pub phase: usize,
+    pub links: Vec<Link>,
+    pub msg: Macro,
+    pub logdata: Macro,
+    pub tags: Vec<String>,
+    pub severity: Option<u8>,
+    pub disruptive: Disruptive,
+    pub status: u16,
+    pub log: bool,
+    pub skip: usize,
+    pub skip_after: Option<String>,
+    /// Index to continue at, resolved from skip_after.
+    pub jump: usize,
+}
+
+#[derive(Debug)]
+pub enum Item {
+    Rule(Box<Rule>),
+    Marker(String),
+}
+
+/// One automaton for every rule, whatever its transformations: a value that
+/// several transform chains leave unchanged is then scanned only once.
+pub struct Prefilter {
+    pub ac: AhoCorasick,
+    /// Pattern -> rule bits it makes possible.
+    pub bits: Vec<Vec<u32>>,
+    pub words: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Chain {
+    pub steps: Vec<T>,
+    /// multiMatch: every intermediate value counts, not only the last.
+    pub multi: bool,
+}
+
+pub struct Group {
+    pub targets: Vec<Target>,
+    pub chain_id: usize,
+}
+
+pub struct RuleSet {
+    pub phases: [Vec<Item>; 5],
+    pub chains: Vec<Chain>,
+    pub prefilter: Option<Prefilter>,
+    pub groups: Vec<Group>,
+    pub cfg: Settings,
+    pub warnings: Vec<String>,
+    pub rules: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct Settings {
+    pub mode: Mode,
+    pub body_access: bool,
+    pub body_limit: usize,
+    /// Inspect the first part of a larger body instead of rejecting it.
+    pub body_partial: bool,
+    pub resp_access: bool,
+    pub resp_limit: usize,
+    pub resp_reject: bool,
+    pub resp_mime: Vec<String>,
+    pub max_args: usize,
+    pub json_depth: usize,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            mode: Mode::Off, body_access: false, body_limit: 13_107_200, body_partial: false,
+            resp_access: false, resp_limit: 524_288, resp_reject: false,
+            resp_mime: vec!["text/plain".into(), "text/html".into()], max_args: 1000, json_depth: 64,
+        }
+    }
+}
+
+// ---------------------------------------------------------------- parsing
+
+#[derive(Clone)]
+struct Defaults { disruptive: Disruptive, status: u16, log: bool, transforms: Vec<T> }
+
+pub struct Parser {
+    items: [Vec<Item>; 5],
+    defaults: HashMap<usize, Defaults>,
+    cfg: Settings,
+    warnings: Vec<String>,
+    pending: Option<Rule>,
+    ids: std::collections::HashSet<u32>,
+    depth: usize,
+    use_prefilter: bool,
+    naxsi: crate::naxsi::Naxsi,
+}
+
+/// Split into arguments, honouring quotes. `\"` inside double quotes is a quote.
+fn words(line: &str) -> Result<Vec<String>, Error> {
+    let b = line.as_bytes();
+    let (mut out, mut i) = (Vec::new(), 0);
+    while i < b.len() {
+        if b[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        let mut w = Vec::new();
+        if b[i] == b'"' || b[i] == b'\'' {
+            let q = b[i];
+            i += 1;
+            loop {
+                match b.get(i) {
+                    None => return Err("unterminated quote".into()),
+                    Some(c) if *c == q => break,
+                    Some(b'\\') if b.get(i + 1) == Some(&q) => {
+                        w.push(q);
+                        i += 2;
+                    }
+                    // Keep an escaped backslash together so `\\"` ends the string.
+                    Some(b'\\') if b.get(i + 1) == Some(&b'\\') => {
+                        w.extend_from_slice(b"\\\\");
+                        i += 2;
+                    }
+                    Some(c) => {
+                        w.push(*c);
+                        i += 1;
+                    }
+                }
+            }
+            i += 1;
+        } else {
+            while i < b.len() && !b[i].is_ascii_whitespace() {
+                w.push(b[i]);
+                i += 1;
+            }
+        }
+        out.push(String::from_utf8(w).map_err(|_| "not UTF-8")?);
+    }
+    Ok(out)
+}
+
+/// Split `a:b,c:'d,e',f` at top-level commas; unquote values.
+fn split_actions(s: &str) -> Result<Vec<(String, Option<String>)>, Error> {
+    let b = s.as_bytes();
+    let (mut out, mut cur, mut quoted, mut i) = (Vec::new(), Vec::new(), false, 0);
+    let flush = |cur: &mut Vec<u8>, out: &mut Vec<(String, Option<String>)>| -> Result<(), Error> {
+        let text = String::from_utf8(std::mem::take(cur)).map_err(|_| "not UTF-8")?;
+        let text = text.trim();
+        if !text.is_empty() {
+            out.push(match text.split_once(':') {
+                Some((k, v)) => (k.trim().to_ascii_lowercase(), Some(v.trim().to_string())),
+                None => (text.to_ascii_lowercase(), None),
+            });
+        }
+        Ok(())
+    };
+    while i < b.len() {
+        match b[i] {
+            b'\\' if quoted && b.get(i + 1) == Some(&b'\'') => {
+                cur.push(b'\'');
+                i += 1;
+            }
+            b'\'' => quoted = !quoted,
+            b',' if !quoted => flush(&mut cur, &mut out)?,
+            c => cur.push(c),
+        }
+        i += 1;
+    }
+    if quoted {
+        return Err("unterminated ' in actions".into());
+    }
+    flush(&mut cur, &mut out)?;
+    Ok(out)
+}
+
+fn compile_macro(s: &str) -> Result<Macro, Error> {
+    let (mut out, mut rest) = (Vec::new(), s);
+    while let Some(i) = rest.find("%{") {
+        let Some(end) = rest[i..].find('}') else { break };
+        if i > 0 {
+            out.push(Piece::Text(rest.as_bytes()[..i].to_vec()));
+        }
+        let name = &rest[i + 2..i + end];
+        let (coll, key) = name.split_once(['.', ':']).map_or((name, None), |(a, b)| (a, Some(b)));
+        match var_by_name(&coll.to_ascii_uppercase()) {
+            Some(v) => out.push(Piece::Var(v, key.map(|k| k.to_ascii_lowercase().into_bytes()))),
+            None => return Err(format!("unknown variable %{{{name}}}")),
+        }
+        rest = &rest[i + end + 1..];
+    }
+    if !rest.is_empty() {
+        out.push(Piece::Text(rest.as_bytes().to_vec()));
+    }
+    Ok(Macro(out))
+}
+
+/// PCRE writes a byte as `\x{ff}`; the byte-mode regex syntax wants `\xff`.
+pub(crate) fn normalize_pattern(p: &str) -> String {
+    let (mut out, mut rest) = (String::with_capacity(p.len()), p);
+    while let Some(i) = rest.find('\\') {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        if let Some(hex) = tail.strip_prefix("\\x{").and_then(|t| t.split_once('}')).map(|t| t.0) {
+            if let Ok(b) = u8::from_str_radix(hex, 16) {
+                out.push_str(&format!("\\x{b:02x}"));
+                rest = &tail[hex.len() + 4..];
+                continue;
+            }
+        }
+        let len = 1 + tail[1..].chars().next().map_or(0, char::len_utf8);
+        out.push_str(&tail[..len]);
+        rest = &tail[len..];
+    }
+    out.push_str(rest);
+    out
+}
+
+pub fn regex(pattern: &str) -> Result<Regex, Error> {
+    RegexBuilder::new(&normalize_pattern(pattern)).unicode(false).dot_matches_new_line(true).multi_line(true)
+        .size_limit(64 << 20).dfa_size_limit(1 << 20)
+        .build().map_err(|e| format!("regex not supported: {e}"))
+}
+
+fn parse_target(s: &str) -> Result<Target, Error> {
+    let (mut s, mut exclude, mut count) = (s.trim(), false, false);
+    loop {
+        if let Some(r) = s.strip_prefix('!') {
+            exclude = true;
+            s = r;
+        } else if let Some(r) = s.strip_prefix('&') {
+            count = true;
+            s = r;
+        } else {
+            break;
+        }
+    }
+    let (name, key) = s.split_once(':').map_or((s, None), |(a, b)| (a, Some(b)));
+    let var = var_by_name(&name.to_ascii_uppercase()).ok_or_else(|| format!("unsupported variable {name}"))?;
+    let sel = match key.map(|k| k.trim_matches('\'')) {
+        None => Sel::All,
+        Some(k) if var == Var::Xml => match k {
+            "/*" => Sel::Key(b"text".to_vec()),
+            "//@*" => Sel::Key(b"attr".to_vec()),
+            _ => return Err(format!("unsupported XPath {k}; only /* and //@* are available")),
+        },
+        Some(k) if k.len() > 2 && k.starts_with('/') && k.ends_with('/') => {
+            Sel::Re(regex(&format!("(?i){}", &k[1..k.len() - 1]))?)
+        }
+        Some(k) => Sel::Key(k.as_bytes().to_vec()),
+    };
+    Ok(Target { var, sel, count, exclude })
+}
+
+fn parse_targets(s: &str) -> Result<Vec<Target>, Error> {
+    // A regex selector may itself contain | or ,
+    let (mut out, mut cur, mut in_re, mut prev) = (Vec::new(), String::new(), false, ' ');
+    for c in s.chars() {
+        match c {
+            '/' if in_re && prev != '\\' => {
+                in_re = false;
+                cur.push(c);
+            }
+            '/' if !in_re && (prev == ':' || prev == '\'') && !cur.to_ascii_uppercase().contains("XML") => {
+                in_re = true;
+                cur.push(c);
+            }
+            '|' | ',' if !in_re => {
+                out.push(parse_target(&std::mem::take(&mut cur))?);
+            }
+            _ => cur.push(c),
+        }
+        prev = c;
+    }
+    out.push(parse_target(&cur)?);
+    Ok(out)
+}
+
+fn parse_ranges(s: &str) -> Result<Vec<(u32, u32)>, Error> {
+    s.split([',', ' ']).filter(|p| !p.is_empty()).map(|p| {
+        let (a, b) = p.split_once('-').unwrap_or((p, p));
+        match (a.trim().parse(), b.trim().parse()) {
+            (Ok(a), Ok(b)) if a <= b => Ok((a, b)),
+            _ => Err(format!("bad id range {p}")),
+        }
+    }).collect()
+}
+pub fn in_ranges(id: u32, ranges: &[(u32, u32)]) -> bool {
+    ranges.iter().any(|(a, b)| (*a..=*b).contains(&id))
+}
+
+/// ModSecurity phrases may contain |hex| sections.
+fn phrases(list: &str) -> Vec<Vec<u8>> {
+    list.split_ascii_whitespace().map(|p| p.as_bytes().to_ascii_lowercase()).collect()
+}
+
+fn build_ac(patterns: &[Vec<u8>]) -> Result<AhoCorasick, Error> {
+    AhoCorasickBuilder::new().ascii_case_insensitive(true).match_kind(MatchKind::Standard)
+        .kind(Some(AhoCorasickKind::ContiguousNFA)).build(patterns).map_err(|e| e.to_string())
+}
+
+/// Returns negation, operator, and literals every match must contain.
+#[allow(clippy::type_complexity)]
+fn parse_op(s: &str, dir: &Path) -> Result<(bool, Op, Option<Vec<Vec<u8>>>), Error> {
+    let (negate, s) = match s.strip_prefix('!') {
+        Some(r) => (true, r.trim_start()),
+        None => (false, s),
+    };
+    let (name, arg) = match s.strip_prefix('@') {
+        Some(r) => r.split_once(char::is_whitespace).map_or((r, ""), |(a, b)| (a, b)),
+        None => ("rx", s),
+    };
+    let trimmed = arg.trim();
+    let num = |c| Ok::<_, Error>(Op::Num(c, compile_macro(trimmed)?));
+    let mut literals = None;
+    let op = match name.to_ascii_lowercase().as_str() {
+        "rx" => {
+            literals = required_literals(&normalize_pattern(arg));
+            Op::Rx(regex(arg)?)
+        }
+        "pm" => {
+            let p = phrases(arg);
+            literals = Some(p.clone());
+            Op::Pm(build_ac(&p)?, p)
+        }
+        "pmf" | "pmfromfile" => {
+            let mut p = Vec::new();
+            for file in arg.split_ascii_whitespace() {
+                let path = dir.join(file);
+                let text = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                p.extend(text.split(|b| *b == b'\n').map(|l| transform::trim(l, true, true))
+                    .filter(|l| !l.is_empty() && l[0] != b'#').map(<[u8]>::to_ascii_lowercase));
+            }
+            literals = Some(p.clone());
+            Op::Pm(build_ac(&p)?, p)
+        }
+        "streq" => Op::StrEq(compile_macro(arg)?),
+        "contains" | "strmatch" => Op::Contains(compile_macro(arg)?),
+        "containsword" => Op::ContainsWord(compile_macro(arg)?),
+        "beginswith" => Op::BeginsWith(compile_macro(arg)?),
+        "endswith" => Op::EndsWith(compile_macro(arg)?),
+        "within" => Op::Within(compile_macro(arg)?),
+        "eq" => num(Cmp::Eq)?,
+        "ge" => num(Cmp::Ge)?,
+        "gt" => num(Cmp::Gt)?,
+        "le" => num(Cmp::Le)?,
+        "lt" => num(Cmp::Lt)?,
+        "validatebyterange" => {
+            let mut table = Box::new([false; 256]);
+            for part in trimmed.split(',') {
+                let (a, b) = part.trim().split_once('-').unwrap_or((part.trim(), part.trim()));
+                let (a, b) = (a.trim().parse::<u8>(), b.trim().parse::<u8>());
+                let (Ok(a), Ok(b)) = (a, b) else { return Err(format!("bad byte range {part}")) };
+                (a..=b).for_each(|i| table[i as usize] = true);
+            }
+            Op::ByteRange(table)
+        }
+        "validateurlencoding" => Op::UrlEncoding,
+        "validateutf8encoding" => Op::Utf8,
+        "ipmatch" => Op::IpMatch(trimmed.split(',').map(|n| parse_net(n.trim())).collect::<Result<_, _>>()?),
+        "ipmatchfromfile" | "ipmatchf" => {
+            let text = std::fs::read_to_string(dir.join(trimmed)).map_err(|e| format!("{trimmed}: {e}"))?;
+            Op::IpMatch(text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .map(parse_net).collect::<Result<_, _>>()?)
+        }
+        "detectsqli" => Op::SqlI,
+        "detectxss" => Op::Xss,
+        "unconditionalmatch" => Op::Always,
+        "nomatch" => Op::Never,
+        other => return Err(format!("unsupported operator @{other}")),
+    };
+    // One-byte phrases or an empty phrase would make the prefilter useless or wrong.
+    let literals = literals.filter(|l| !negate && !l.is_empty() && l.iter().all(|x| !x.is_empty()));
+    Ok((negate, op, literals))
+}
+
+fn parse_net(s: &str) -> Result<(IpAddr, u8), Error> {
+    let bad = || format!("bad network {s}");
+    let (ip, bits) = s.split_once('/').map_or((s, None), |(a, b)| (a, Some(b)));
+    let ip: IpAddr = ip.parse().map_err(|_| bad())?;
+    let max = if ip.is_ipv4() { 32 } else { 128 };
+    let bits = bits.map_or(Ok(max), |b| b.parse::<u8>().map_err(|_| bad()))?;
+    if bits > max { Err(bad()) } else { Ok((ip, bits)) }
+}
+
+fn severity(s: &str) -> Result<u8, Error> {
+    const NAMES: [&str; 8] = ["EMERGENCY", "ALERT", "CRITICAL", "ERROR", "WARNING", "NOTICE", "INFO", "DEBUG"];
+    NAMES.iter().position(|n| n.eq_ignore_ascii_case(s)).map(|i| i as u8)
+        .or_else(|| s.parse().ok().filter(|n| *n < 8)).ok_or_else(|| format!("bad severity {s}"))
+}
+
+fn on_off(s: &str) -> Result<bool, Error> {
+    match s.to_ascii_lowercase().as_str() {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(format!("expected On or Off, got {s}")),
+    }
+}
+fn mode(s: &str) -> Result<Mode, Error> {
+    match s.to_ascii_lowercase().as_str() {
+        "on" => Ok(Mode::On),
+        "off" => Ok(Mode::Off),
+        "detectiononly" => Ok(Mode::Detect),
+        _ => Err(format!("bad SecRuleEngine value {s}")),
+    }
+}
+
+fn parse_ctl(s: &str) -> Result<Ctl, Error> {
+    let (name, value) = s.split_once('=').ok_or_else(|| format!("bad ctl {s}"))?;
+    let split = || value.split_once(';').ok_or_else(|| format!("bad ctl {s}"));
+    let target = |t: &str| parse_target(t.trim_start_matches('!'));
+    Ok(match name.trim().to_ascii_lowercase().as_str() {
+        "ruleengine" => Ctl::Engine(mode(value)?),
+        "ruleremovebyid" => Ctl::Remove(Pick::Ids(parse_ranges(value)?), [].into()),
+        "ruleremovebytag" => Ctl::Remove(Pick::Tag(regex(value)?), [].into()),
+        "ruleremovetargetbyid" => Ctl::RemoveTarget(Pick::Ids(parse_ranges(split()?.0)?), [].into(), target(split()?.1)?),
+        "ruleremovetargetbytag" => Ctl::RemoveTarget(Pick::Tag(regex(split()?.0)?), [].into(), target(split()?.1)?),
+        "requestbodyprocessor" => Ctl::BodyProcessor(match value.to_ascii_uppercase().as_str() {
+            "URLENCODED" => Processor::Urlencoded,
+            "MULTIPART" => Processor::Multipart,
+            "JSON" => Processor::Json,
+            "XML" => Processor::Xml,
+            _ => return Err(format!("unsupported body processor {value}")),
+        }),
+        "forcerequestbodyvariable" => Ctl::ForceBody(on_off(value)?),
+        "requestbodyaccess" => Ctl::BodyAccess(on_off(value)?),
+        "responsebodyaccess" => Ctl::RespBodyAccess(on_off(value)?),
+        "auditengine" | "auditlogparts" | "debugloglevel" => Ctl::Nothing,
+        other => return Err(format!("unsupported ctl {other}")),
+    })
+}
+
+fn parse_setvar(s: &str) -> Result<Option<SetVar>, Error> {
+    let (unset, s) = s.strip_prefix('!').map_or((false, s), |r| (true, r));
+    let (name, value) = s.split_once('=').map_or((s, "1"), |(a, b)| (a, b));
+    let (coll, key) = name.split_once(['.', ':']).ok_or_else(|| format!("bad setvar {s}"))?;
+    if !coll.trim().eq_ignore_ascii_case("tx") {
+        return Ok(None);
+    }
+    let key = compile_macro(&key.trim().to_ascii_lowercase())?;
+    if unset {
+        return Ok(Some(SetVar::Unset(key)));
+    }
+    Ok(Some(match value.as_bytes().first() {
+        Some(b'+') => SetVar::Add(key, compile_macro(&value[1..])?, 1),
+        Some(b'-') => SetVar::Add(key, compile_macro(&value[1..])?, -1),
+        _ => SetVar::Set(key, compile_macro(value)?),
+    }))
+}
+
+impl Default for Parser {
+    fn default() -> Self {
+        Parser::new(true)
+    }
+}
+
+impl Parser {
+    /// `use_prefilter = false` exists to test that the prefilter changes nothing.
+    pub fn new(use_prefilter: bool) -> Self {
+        Parser {
+            items: Default::default(), defaults: HashMap::new(), cfg: Settings::default(),
+            warnings: Vec::new(), pending: None, ids: Default::default(), depth: 0, use_prefilter, naxsi: Default::default(),
+        }
+    }
+
+    pub fn file(&mut self, path: &Path) -> Result<(), Error> {
+        if self.depth > 16 {
+            return Err(format!("{}: Include nested too deeply", path.display()));
+        }
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        self.depth += 1;
+        let dir = path.parent().unwrap_or(Path::new("."));
+        let r = self.text(&text, dir, &path.display().to_string());
+        self.depth -= 1;
+        r
+    }
+
+    pub fn text(&mut self, text: &str, dir: &Path, name: &str) -> Result<(), Error> {
+        let (mut joined, mut start) = (String::new(), 0);
+        for (n, line) in text.lines().enumerate() {
+            if joined.is_empty() {
+                start = n + 1;
+                if line.trim_start().starts_with('#') {
+                    continue;
+                }
+            }
+            let line = line.trim_end_matches('\r');
+            let line = if joined.is_empty() { line } else { line.trim_start() };
+            if let Some(l) = line.strip_suffix('\\') {
+                joined.push_str(l);
+                continue;
+            }
+            joined.push_str(line);
+            let full = std::mem::take(&mut joined);
+            if !full.trim().is_empty() {
+                self.directive(full.trim(), dir).map_err(|e| {
+                    if e.contains(": line ") { e } else { format!("{name}: line {start}: {e}") }
+                })?;
+            }
+        }
+        if !joined.trim().is_empty() {
+            return Err(format!("{name}: line {start}: file ends in a continued line"));
+        }
+        if self.pending.is_some() {
+            return Err(format!("{name}: a chain is not finished"));
+        }
+        Ok(())
+    }
+
+    fn directive(&mut self, line: &str, dir: &Path) -> Result<(), Error> {
+        let w = words(line)?;
+        let arg = |i: usize| w.get(i).map(String::as_str).ok_or_else(|| format!("{} needs a value", w[0]));
+        let name = w[0].to_ascii_lowercase();
+        if self.pending.is_some() && name != "secrule" {
+            return Err("the previous rule ends in `chain`, so a SecRule must follow".into());
+        }
+        let size = |s: &str| s.parse::<usize>().map_err(|_| format!("bad size {s}"));
+        match name.as_str() {
+            "mainrule" | "basicrule" | "checkrule" => {
+                let line = line.trim_end().strip_suffix(';').ok_or("a NAXSI rule must end in ;")?;
+                if let Some(rule) = self.naxsi.directive(&words(line)?)? {
+                    if !self.ids.insert(rule.id) {
+                        return Err(format!("duplicate rule id {}", rule.id));
+                    }
+                    self.items[1].push(Item::Rule(Box::new(rule)));
+                }
+            }
+            "secrule" => {
+                let targets = parse_targets(arg(1)?)?;
+                let (negate, op, literals) = parse_op(arg(2)?, dir)?;
+                self.rule(targets, negate, op, literals, w.get(3).map_or("", String::as_str))?;
+            }
+            "secaction" => self.rule(Vec::new(), false, Op::Always, None, arg(1)?)?,
+            "secmarker" => self.items.iter_mut().for_each(|p| p.push(Item::Marker(w[1..].join(" ")))),
+            "secdefaultaction" => {
+                let mut phase = 2;
+                let mut d = Defaults { disruptive: Disruptive::None, status: 403, log: true, transforms: vec![] };
+                for (k, v) in split_actions(arg(1)?)? {
+                    match (k.as_str(), v.as_deref()) {
+                        ("phase", Some(v)) => phase = parse_phase(v)?,
+                        ("deny", _) => d.disruptive = Disruptive::Deny,
+                        ("drop", _) => d.disruptive = Disruptive::Drop,
+                        ("pass", _) => d.disruptive = Disruptive::None,
+                        ("status", Some(v)) => d.status = v.parse().map_err(|_| "bad status")?,
+                        ("log", _) => d.log = true,
+                        ("nolog", _) => d.log = false,
+                        ("auditlog" | "noauditlog", _) => {}
+                        ("t", Some("none")) => d.transforms.clear(),
+                        ("t", Some(v)) => d.transforms.push(transform::parse(v).ok_or(format!("unknown t:{v}"))?),
+                        _ => return Err(format!("unsupported default action {k}")),
+                    }
+                }
+                self.defaults.insert(phase, d);
+            }
+            "secruleengine" => self.cfg.mode = mode(arg(1)?)?,
+            "secrequestbodyaccess" => self.cfg.body_access = on_off(arg(1)?)?,
+            "secrequestbodylimit" => self.cfg.body_limit = size(arg(1)?)?,
+            "secrequestbodylimitaction" => self.cfg.body_partial = arg(1)?.eq_ignore_ascii_case("ProcessPartial"),
+            "secresponsebodyaccess" => self.cfg.resp_access = on_off(arg(1)?)?,
+            "secresponsebodylimit" => self.cfg.resp_limit = size(arg(1)?)?,
+            "secresponsebodylimitaction" => self.cfg.resp_reject = arg(1)?.eq_ignore_ascii_case("Reject"),
+            "secresponsebodymimetype" => self.cfg.resp_mime = w[1..].iter().map(|m| m.to_ascii_lowercase()).collect(),
+            "secargumentslimit" => self.cfg.max_args = size(arg(1)?)?,
+            "secrequestbodyjsondepthlimit" => self.cfg.json_depth = size(arg(1)?)?.min(512),
+            "secruleremovebyid" => {
+                let r = parse_ranges(&w[1..].join(" "))?;
+                self.retain(|rule| !in_ranges(rule.id, &r));
+            }
+            "secruleremovebytag" => {
+                let r = regex(arg(1)?)?;
+                self.retain(|rule| !rule.tags.iter().any(|t| r.is_match(t.as_bytes())));
+            }
+            "secruleupdatetargetbyid" => {
+                let (r, t) = (parse_ranges(arg(1)?)?, parse_targets(arg(2)?)?);
+                self.update(&t, |rule| in_ranges(rule.id, &r));
+            }
+            "secruleupdatetargetbytag" => {
+                let (r, t) = (regex(arg(1)?)?, parse_targets(arg(2)?)?);
+                self.update(&t, |rule| rule.tags.iter().any(|x| r.is_match(x.as_bytes())));
+            }
+            "include" => {
+                for path in expand(&dir.join(arg(1)?))? {
+                    self.file(&path)?;
+                }
+            }
+            // Logging, temp files and limits that nginx itself controls.
+            "seccomponentsignature" | "secauditengine" | "secauditlog" | "secauditlogparts" | "secauditlogtype"
+            | "secauditlogformat" | "secauditlogrelevantstatus" | "secauditlogstoragedir" | "secauditlogdirmode"
+            | "secauditlogfilemode" | "secdebuglog" | "secdebugloglevel" | "sectmpdir" | "secdatadir"
+            | "secargumentseparator" | "seccookieformat" | "secunicodemapfile" | "secstatusengine"
+            | "secrequestbodynofileslimit" | "secrequestbodyinmemorylimit" | "secpcrematchlimit"
+            | "secpcrematchlimitrecursion" | "seccollectiontimeout" | "secuploaddir" | "secuploadkeepfiles"
+            | "secuploadfilemode" | "secserversignature" | "sectmpsaveuploadedfiles" => {}
+            _ => return Err(format!("unsupported directive {}", w[0])),
+        }
+        Ok(())
+    }
+
+    fn retain(&mut self, keep: impl Fn(&Rule) -> bool) {
+        for p in &mut self.items {
+            p.retain(|i| !matches!(i, Item::Rule(r) if !keep(r)));
+        }
+    }
+    fn update(&mut self, extra: &[Target], hit: impl Fn(&Rule) -> bool) {
+        for item in self.items.iter_mut().flatten() {
+            if let Item::Rule(r) = item {
+                if hit(r) {
+                    r.links[0].targets.extend_from_slice(extra);
+                }
+            }
+        }
+    }
+
+    fn rule(&mut self, targets: Vec<Target>, negate: bool, op: Op, literals: Option<Vec<Vec<u8>>>, actions: &str) -> Result<(), Error> {
+        let acts = split_actions(actions)?;
+        let phase = match &self.pending {
+            Some(r) => r.phase,
+            None => acts.iter().rev().find(|a| a.0 == "phase").and_then(|a| a.1.as_deref()).map_or(Ok(2), parse_phase)?,
+        };
+        let d = self.defaults.get(&phase).cloned()
+            .unwrap_or(Defaults { disruptive: Disruptive::None, status: 403, log: true, transforms: vec![] });
+        let mut link = Link {
+            targets, op, negate, transforms: d.transforms.clone(), chain_id: 0, multi: false, capture: false,
+            setvars: vec![], ctls: vec![], bit: None, group: 0, literals, count: false,
+        };
+        let first = self.pending.is_none();
+        let mut rule = self.pending.take().unwrap_or(Rule {
+            id: 0, phase, links: vec![], msg: Macro::default(), logdata: Macro::default(), tags: vec![],
+            severity: None, disruptive: Disruptive::Block, status: d.status, log: d.log, skip: 0,
+            skip_after: None, jump: 0,
+        });
+        let mut chain = false;
+        for (k, v) in acts {
+            let val = || v.clone().ok_or_else(|| format!("action {k} needs a value"));
+            if !first && matches!(k.as_str(), "id" | "phase" | "deny" | "block" | "drop" | "allow" | "redirect" | "skip" | "skipafter") {
+                return Err(format!("{k} is only allowed on the first rule of a chain"));
+            }
+            match k.as_str() {
+                "id" => rule.id = val()?.parse().map_err(|_| "bad id")?,
+                "phase" => {}
+                "msg" => rule.msg = compile_macro(&val()?)?,
+                "logdata" => rule.logdata = compile_macro(&val()?)?,
+                "tag" => rule.tags.push(val()?),
+                "severity" => rule.severity = Some(severity(&val()?)?),
+                "ver" | "rev" | "maturity" | "accuracy" | "auditlog" | "noauditlog" | "sanitisematched"
+                | "sanitisematchedbytes" | "sanitisearg" | "sanitiserequestheader" => {}
+                "deny" => rule.disruptive = Disruptive::Deny,
+                "block" => rule.disruptive = Disruptive::Block,
+                "drop" => rule.disruptive = Disruptive::Drop,
+                "pass" => rule.disruptive = Disruptive::None,
+                "allow" => rule.disruptive = Disruptive::Allow(match v.as_deref() {
+                    None => AllowScope::All,
+                    Some("phase") => AllowScope::Phase,
+                    Some("request") => AllowScope::Request,
+                    Some(o) => return Err(format!("bad allow:{o}")),
+                }),
+                "redirect" => {
+                    rule.disruptive = Disruptive::Redirect(val()?.into_bytes());
+                    if !(300..400).contains(&rule.status) {
+                        rule.status = 302;
+                    }
+                }
+                "status" => rule.status = val()?.parse().ok().filter(|s| (300..600).contains(s)).ok_or("bad status")?,
+                "log" => rule.log = true,
+                "nolog" => rule.log = false,
+                "t" => match val()?.as_str() {
+                    "none" => link.transforms.clear(),
+                    t => link.transforms.push(transform::parse(t).ok_or(format!("unknown transformation t:{t}"))?),
+                },
+                "multimatch" => link.multi = true,
+                "capture" => link.capture = true,
+                "chain" => chain = true,
+                "skip" => rule.skip = val()?.parse().map_err(|_| "bad skip")?,
+                "skipafter" => rule.skip_after = Some(val()?),
+                "ctl" => link.ctls.push(parse_ctl(&val()?)?),
+                "setvar" => match parse_setvar(&val()?)? {
+                    Some(s) => link.setvars.push(s),
+                    None => self.warnings.push(format!("rule {}: setvar on a persistent collection is ignored", rule.id)),
+                },
+                "initcol" | "setuid" | "setsid" | "expirevar" | "deprecatevar" => {
+                    self.warnings.push(format!("rule {}: {k} is ignored; persistent collections are not available", rule.id));
+                }
+                _ => return Err(format!("unsupported action {k}")),
+            }
+        }
+        rule.links.push(link);
+        if chain {
+            self.pending = Some(rule);
+            return Ok(());
+        }
+        if rule.id == 0 {
+            return Err("a rule needs an id".into());
+        }
+        if !self.ids.insert(rule.id) {
+            return Err(format!("duplicate rule id {}", rule.id));
+        }
+        if rule.disruptive == Disruptive::Block {
+            rule.disruptive = d.disruptive;
+        }
+        self.items[phase - 1].push(Item::Rule(Box::new(rule)));
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<RuleSet, Error> {
+        std::mem::take(&mut self.naxsi).finish(&mut self.items[1])?;
+        let mut chains: Vec<Chain> = vec![];
+        let mut chain_index: HashMap<Chain, usize> = HashMap::new();
+        let mut groups: Vec<Group> = vec![];
+        let mut group_index: HashMap<String, usize> = HashMap::new();
+        let mut literals: HashMap<Vec<u8>, Vec<u32>> = HashMap::new();
+        let mut next_bit = 0;
+        let mut count = 0;
+        for (phase, items) in self.items.iter_mut().enumerate() {
+            let markers: HashMap<String, usize> = items.iter().enumerate()
+                .filter_map(|(i, it)| if let Item::Marker(m) = it { Some((m.clone(), i)) } else { None }).collect();
+            for (i, item) in items.iter_mut().enumerate() {
+                let Item::Rule(rule) = item else { continue };
+                count += 1;
+                if let Some(m) = &rule.skip_after {
+                    rule.jump = markers.get(m).copied().filter(|j| *j > i)
+                        .ok_or_else(|| format!("rule {}: skipAfter:{m} has no marker after it", rule.id))?;
+                }
+                for link in &mut rule.links {
+                    link.chain_id = *chain_index.entry(Chain { steps: link.transforms.clone(), multi: link.multi }).or_insert_with_key(|c| {
+                        chains.push(c.clone());
+                        chains.len() - 1
+                    });
+                    let lits = link.literals.take();
+                    if !self.use_prefilter || link.targets.iter().any(|t| t.count || (t.var.dynamic() && !t.exclude)) {
+                        continue;
+                    }
+                    let Some(lits) = lits else { continue };
+                    let bit = next_bit;
+                    next_bit += 1;
+                    for l in lits {
+                        literals.entry(l).or_default().push(bit as u32);
+                    }
+                    link.bit = Some(bit);
+                    let key = format!("{phase}/{}/{:?}", link.chain_id, link.targets);
+                    link.group = *group_index.entry(key).or_insert_with(|| {
+                        groups.push(Group { targets: link.targets.clone(), chain_id: link.chain_id });
+                        groups.len() - 1
+                    });
+                }
+            }
+        }
+        let prefilter = if literals.is_empty() {
+            None
+        } else {
+            let (pats, bits): (Vec<_>, Vec<_>) = literals.into_iter().unzip();
+            Some(Prefilter { ac: build_ac(&pats)?, bits, words: next_bit.div_ceil(64) })
+        };
+        let known: Vec<(u32, Vec<String>)> = self.items.iter().flatten()
+            .filter_map(|i| if let Item::Rule(r) = i { Some((r.id, r.tags.clone())) } else { None }).collect();
+        for item in self.items.iter_mut().flatten() {
+            let Item::Rule(rule) = item else { continue };
+            for ctl in rule.links.iter_mut().flat_map(|l| &mut l.ctls) {
+                let (Ctl::Remove(pick, ids) | Ctl::RemoveTarget(pick, ids, _)) = ctl else { continue };
+                let mut hit: Vec<u32> = known.iter().filter(|(id, tags)| match pick {
+                    Pick::Ids(r) => in_ranges(*id, r),
+                    Pick::Tag(re) => tags.iter().any(|t| re.is_match(t.as_bytes())),
+                }).map(|k| k.0).collect();
+                hit.sort_unstable();
+                *ids = hit.into();
+            }
+        }
+        self.warnings.sort();
+        self.warnings.dedup();
+        Ok(RuleSet { phases: self.items, chains, prefilter, groups, cfg: self.cfg, warnings: self.warnings, rules: count })
+    }
+}
+
+fn parse_phase(s: &str) -> Result<usize, Error> {
+    match s.to_ascii_lowercase().as_str() {
+        "1" => Ok(1),
+        "2" | "request" => Ok(2),
+        "3" => Ok(3),
+        "4" | "response" => Ok(4),
+        "5" | "logging" => Ok(5),
+        _ => Err(format!("bad phase {s}")),
+    }
+}
+
+/// Include accepts `*` in the last path component, sorted by name.
+fn expand(path: &Path) -> Result<Vec<PathBuf>, Error> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let Some((pre, post)) = name.split_once('*') else { return Ok(vec![path.to_path_buf()]) };
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let mut out: Vec<PathBuf> = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?
+        .filter_map(Result::ok).map(|e| e.path())
+        .filter(|p| p.file_name().and_then(|n| n.to_str())
+            .is_some_and(|n| n.len() >= pre.len() + post.len() && n.starts_with(pre) && n.ends_with(post)))
+        .collect();
+    out.sort();
+    Ok(out)
+}

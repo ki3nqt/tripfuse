@@ -1,0 +1,968 @@
+//! One transaction: collects variables, runs the rules, remembers the outcome.
+
+use crate::body;
+use crate::seclang::*;
+use crate::transform::{self, find, T};
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::rc::Rc;
+
+type Bytes = Rc<[u8]>;
+
+struct Val {
+    key: Bytes,
+    /// Index into the interned texts.
+    text: u32,
+}
+
+/// A distinct byte string seen in this transaction. Equal values, and values a
+/// transformation leaves alone, share one entry and so are examined once.
+struct Text {
+    bytes: Bytes,
+    /// Rule bits this text could match, once scanned.
+    bits: Option<Rc<[u64]>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    Deny(u16),
+    Drop,
+    Redirect(u16, Vec<u8>),
+}
+
+#[derive(Debug, Clone)]
+pub struct Verdict {
+    pub rule: u32,
+    pub action: Action,
+}
+
+#[derive(Debug, Clone)]
+pub struct Hit {
+    pub rule: u32,
+    pub phase: usize,
+    pub severity: Option<u8>,
+    pub msg: Vec<u8>,
+    pub data: Vec<u8>,
+    pub var: Vec<u8>,
+    pub blocked: bool,
+}
+
+/// One matched value, waiting for its rule's actions.
+struct Matched {
+    name: Vec<u8>,
+    value: Bytes,
+}
+
+pub struct Tx {
+    rules: Rc<RuleSet>,
+    vars: Vec<Vec<u32>>,
+    vals: Vec<Val>,
+    texts: Vec<Text>,
+    index: HashMap<Bytes, u32>,
+    /// [text * chains + chain] -> transformed text + 1, or 0 if not computed.
+    done: Vec<u32>,
+    /// Same, for multiMatch chains: every intermediate text.
+    stages: HashMap<(u32, u32), Rc<[u32]>>,
+    /// Rules that could match something in a whole collection, per chain.
+    unions: HashMap<(usize, usize), Rc<[u64]>>,
+    groups: HashMap<usize, Rc<[u64]>>,
+    tx: HashMap<Vec<u8>, Vec<u8>>,
+    matched: Vec<Matched>,
+    pub mode: Mode,
+    pub hits: Vec<Hit>,
+    pub verdict: Option<Verdict>,
+    /// What would have been done if detection-only were off.
+    pub would: Option<Verdict>,
+    allow_all: bool,
+    allow_request: bool,
+    removed: std::collections::HashSet<u32>,
+    excluded: Vec<(Rc<[u32]>, Target)>,
+    processor: Option<Processor>,
+    force_body: bool,
+    pub body_access: bool,
+    pub resp_access: bool,
+    remote: Option<IpAddr>,
+    content_type: Vec<u8>,
+    resp_type: Vec<u8>,
+    /// Time spent per rule, for examples/profile.rs.
+    #[cfg(feature = "trace")]
+    pub trace: HashMap<u32, u128>,
+}
+
+/// Overlapping occurrences of lower-case `s` in `v`, ignoring case.
+fn occurrences(v: &[u8], s: &[u8]) -> usize {
+    if s.is_empty() { 0 } else { v.windows(s.len()).filter(|w| w.eq_ignore_ascii_case(s)).count() }
+}
+
+/// Letters, digits and _ only: a single token, which is never an injection.
+/// Skips the tokenizer for most form values. See the test below.
+fn one_word(v: &[u8]) -> bool {
+    v.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+fn atoi(s: &[u8]) -> i64 {
+    let s = transform::trim(s, true, false);
+    let (neg, digits) = match s.first() {
+        Some(b'-') => (true, &s[1..]),
+        Some(b'+') => (false, &s[1..]),
+        _ => (false, s),
+    };
+    let n = digits.iter().take_while(|b| b.is_ascii_digit())
+        .fold(0i64, |a, b| a.saturating_mul(10).saturating_add((b - b'0') as i64));
+    if neg { -n } else { n }
+}
+
+fn in_net(ip: IpAddr, (net, bits): &(IpAddr, u8)) -> bool {
+    let shift = |max: u32| max - *bits as u32;
+    match (ip, net) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => *bits == 0 || u32::from(a) >> shift(32) == u32::from(*b) >> shift(32),
+        (IpAddr::V6(a), IpAddr::V6(b)) => *bits == 0 || u128::from(a) >> shift(128) == u128::from(*b) >> shift(128),
+        (IpAddr::V6(a), IpAddr::V4(_)) => a.to_ipv4_mapped().is_some_and(|a| in_net(a.into(), &(*net, *bits))),
+        _ => false,
+    }
+}
+
+impl Tx {
+    pub fn new(rules: Rc<RuleSet>, mode: Option<Mode>) -> Tx {
+        let c = &rules.cfg;
+        Tx {
+            vars: vec![Vec::new(); VAR_COUNT], vals: Vec::with_capacity(64), texts: Vec::with_capacity(64),
+            index: HashMap::with_capacity(64), done: vec![], stages: HashMap::new(), unions: HashMap::new(), groups: HashMap::new(), tx: HashMap::with_capacity(64), matched: vec![], mode: mode.unwrap_or(c.mode),
+            hits: vec![], verdict: None, would: None, allow_all: false, allow_request: false,
+            removed: Default::default(), excluded: vec![], processor: None, force_body: false,
+            body_access: c.body_access, resp_access: c.resp_access, remote: None, content_type: vec![],
+            resp_type: vec![], #[cfg(feature = "trace")] trace: HashMap::new(), rules,
+        }
+    }
+
+    fn put(&mut self, var: Var, key: &[u8], val: &[u8]) {
+        let text = self.intern(val);
+        self.vals.push(Val { key: key.into(), text });
+        self.vars[var as usize].push(self.vals.len() as u32 - 1);
+    }
+    fn intern(&mut self, bytes: &[u8]) -> u32 {
+        if let Some(i) = self.index.get(bytes) {
+            return *i;
+        }
+        let bytes: Bytes = bytes.into();
+        let i = self.texts.len() as u32;
+        self.index.insert(bytes.clone(), i);
+        self.texts.push(Text { bytes, bits: None });
+        self.done.resize(self.texts.len() * self.rules.chains.len(), 0);
+        i
+    }
+    /// Replace a single-valued variable.
+    fn set(&mut self, var: Var, val: &[u8]) {
+        self.vars[var as usize].clear();
+        self.put(var, b"", val);
+    }
+    fn arg(&mut self, post: bool, key: &[u8], val: &[u8]) {
+        let (v, n) = if post { (Var::ArgsPost, Var::ArgsPostNames) } else { (Var::ArgsGet, Var::ArgsGetNames) };
+        self.put(v, key, val);
+        self.put(n, key, key);
+        // ARGS shares the value ids, and with them the transformation cache.
+        let id = self.vals.len() as u32;
+        self.vars[Var::Args as usize].push(id - 2);
+        self.vars[Var::ArgsNames as usize].push(id - 1);
+    }
+    pub fn set_tx(&mut self, key: &str, val: &[u8]) {
+        self.tx.insert(key.as_bytes().to_vec(), val.to_vec());
+    }
+    pub fn get_tx(&self, key: &str) -> Option<&[u8]> {
+        self.tx.get(key.as_bytes()).map(Vec::as_slice)
+    }
+
+    // -------------------------------------------------------------- input
+
+    pub fn connection(&mut self, remote: &[u8], unique_id: &[u8]) {
+        self.remote = std::str::from_utf8(remote).ok().and_then(|s| s.parse().ok());
+        self.set(Var::RemoteAddr, remote);
+        self.set(Var::UniqueId, unique_id);
+    }
+
+    pub fn request_line(&mut self, method: &[u8], uri: &[u8], protocol: &[u8], line: &[u8]) {
+        self.set(Var::Method, method);
+        self.set(Var::Protocol, protocol);
+        self.set(Var::ReqLine, line);
+        self.set(Var::UriRaw, uri);
+        // REQUEST_URI leaves out scheme and host; the fragment is never decoded away.
+        let rel = match find(uri, b"://").filter(|n| *n < 8 && !uri.starts_with(b"/")) {
+            Some(n) => uri[n + 3..].iter().position(|b| *b == b'/').map_or(&b"/"[..], |s| &uri[n + 3 + s..]),
+            None => uri,
+        };
+        self.set(Var::Uri, rel);
+        let (path, query) = match rel.iter().position(|b| *b == b'?') {
+            Some(i) => (&rel[..i], &rel[i + 1..]),
+            None => (rel, &b""[..]),
+        };
+        // Decoded once, as the server does; rules decode further where it matters.
+        let path = &transform::path_decode(path)[..];
+        self.set(Var::Filename, path);
+        self.set(Var::Basename, path.rsplit(|b| *b == b'/' || *b == b'\\').next().unwrap_or(b""));
+        self.set(Var::Query, query);
+        let max = self.rules.cfg.max_args;
+        for (n, (k, v)) in body::urlencoded(query).enumerate() {
+            if n >= max {
+                self.body_error("too many query arguments");
+                break;
+            }
+            self.arg(false, &k, &v);
+        }
+    }
+
+    pub fn request_header(&mut self, name: &[u8], value: &[u8]) {
+        self.put(Var::ReqHeaders, name, value);
+        self.put(Var::ReqHeadersNames, name, name);
+        if name.eq_ignore_ascii_case(b"cookie") {
+            for c in value.split(|b| *b == b';') {
+                let c = transform::trim(c, true, false);
+                if c.is_empty() {
+                    continue;
+                }
+                let i = c.iter().position(|b| *b == b'=').unwrap_or(c.len());
+                self.put(Var::Cookies, &c[..i], c.get(i + 1..).unwrap_or(b""));
+                self.put(Var::CookiesNames, &c[..i], &c[..i]);
+            }
+        } else if name.eq_ignore_ascii_case(b"content-type") {
+            self.content_type = value.to_vec();
+        }
+    }
+
+    pub fn response_status(&mut self, status: u16, protocol: &[u8]) {
+        self.set(Var::RespStatus, status.to_string().as_bytes());
+        self.set(Var::RespProtocol, protocol);
+    }
+    pub fn response_header(&mut self, name: &[u8], value: &[u8]) {
+        self.put(Var::RespHeaders, name, value);
+        self.put(Var::RespHeadersNames, name, name);
+        if name.eq_ignore_ascii_case(b"content-type") {
+            self.resp_type = value.to_ascii_lowercase();
+            self.set(Var::RespContentType, value);
+        }
+    }
+
+    fn body_error(&mut self, msg: &str) {
+        for v in [Var::ReqbodyError, Var::ReqbodyProcError] {
+            self.set(v, b"1");
+        }
+        for v in [Var::ReqbodyErrorMsg, Var::ReqbodyProcErrorMsg] {
+            self.set(v, msg.as_bytes());
+        }
+    }
+
+    /// `overflow`: the body was longer than the limit and `data` is only its start.
+    pub fn request_body(&mut self, data: &[u8], overflow: bool) {
+        let proc = self.processor.or_else(|| {
+            let ct = self.content_type.to_ascii_lowercase();
+            if ct.starts_with(b"application/x-www-form-urlencoded") {
+                Some(Processor::Urlencoded)
+            } else if ct.starts_with(b"multipart/form-data") {
+                Some(Processor::Multipart)
+            } else {
+                None
+            }
+        });
+        self.set(Var::BodyLength, data.len().to_string().as_bytes());
+        self.set(Var::InboundOverflow, if overflow { b"1" } else { b"0" });
+        if data.is_empty() {
+            return;
+        }
+        let (depth, max) = (self.rules.cfg.json_depth, self.rules.cfg.max_args);
+        let name: &[u8] = match proc {
+            Some(Processor::Urlencoded) => {
+                for (n, (k, v)) in body::urlencoded(data).enumerate() {
+                    if n >= max {
+                        self.body_error("too many arguments");
+                        break;
+                    }
+                    self.arg(true, &k, &v);
+                }
+                b"URLENCODED"
+            }
+            Some(Processor::Multipart) => {
+                match body::multipart(data, &self.content_type) {
+                    Ok(m) => {
+                        if m.fields.len() + m.files.len() > max {
+                            self.body_error("too many parts");
+                        }
+                        for (k, v) in m.fields.iter().take(max) {
+                            self.arg(true, k, v);
+                        }
+                        let mut total = 0;
+                        for (k, f, size) in m.files.iter().take(max) {
+                            self.put(Var::Files, k, f);
+                            self.put(Var::FilesNames, k, k);
+                            self.put(Var::MultipartFilename, k, f);
+                            self.put(Var::MultipartName, k, k);
+                            self.put(Var::FilesSizes, k, size.to_string().as_bytes());
+                            total += size;
+                        }
+                        self.set(Var::FilesCombinedSize, total.to_string().as_bytes());
+                        for (k, h) in m.part_headers.iter().take(max * 4) {
+                            self.put(Var::PartHeaders, k, h);
+                        }
+                        self.set(Var::MultipartStrictError, if m.strict_error { b"1" } else { b"0" });
+                        self.set(Var::MultipartUnmatched, if m.unmatched_boundary { b"1" } else { b"0" });
+                    }
+                    Err(e) => {
+                        self.set(Var::MultipartStrictError, b"1");
+                        self.body_error(e);
+                    }
+                }
+                b"MULTIPART"
+            }
+            Some(Processor::Json) => {
+                match body::json(data, depth, max) {
+                    Ok(pairs) => pairs.iter().for_each(|(k, v)| self.arg(true, k, v)),
+                    Err(e) => self.body_error(e),
+                }
+                b"JSON"
+            }
+            Some(Processor::Xml) => {
+                match body::xml(data, depth, max) {
+                    Ok((text, attrs)) => {
+                        self.put(Var::Xml, b"text", &text);
+                        attrs.iter().for_each(|a| self.put(Var::Xml, b"attr", a));
+                    }
+                    Err(e) => self.body_error(e),
+                }
+                b"XML"
+            }
+            None => b"",
+        };
+        self.set(Var::ReqbodyProcessor, name);
+        // Raw text stays visible where parsing hides something: element names in
+        // XML, and everything in a body no parser understood.
+        if self.force_body || matches!(proc, None | Some(Processor::Urlencoded | Processor::Xml)) || self.vars[Var::ReqbodyError as usize].len() > 1 {
+            self.set(Var::Body, data);
+        }
+    }
+
+    pub fn wants_response_body(&self) -> bool {
+        self.resp_access && self.mode != Mode::Off && !self.allow_all
+            && self.rules.cfg.resp_mime.iter().any(|m| self.resp_type.split(|b| *b == b';').next()
+                .is_some_and(|t| transform::trim(t, true, true) == m.as_bytes()))
+    }
+    pub fn response_body(&mut self, data: &[u8], overflow: bool) {
+        self.set(Var::RespBody, data);
+        self.set(Var::RespContentLength, data.len().to_string().as_bytes());
+        self.set(Var::OutboundOverflow, if overflow { b"1" } else { b"0" });
+    }
+
+    // --------------------------------------------------------- evaluation
+
+    /// The text after a whole transform chain.
+    fn transformed(&mut self, text: u32, chain: usize) -> u32 {
+        let slot = text as usize * self.rules.chains.len() + chain;
+        if self.done[slot] != 0 {
+            return self.done[slot] - 1;
+        }
+        let rules = self.rules.clone();
+        let mut new: Option<Vec<u8>> = None;
+        for t in &rules.chains[chain].steps {
+            if let Some(v) = transform::apply(*t, new.as_deref().unwrap_or(&self.texts[text as usize].bytes)) {
+                new = Some(v);
+            }
+        }
+        let out = new.map_or(text, |v| self.intern(&v));
+        self.done[slot] = out + 1;
+        out
+    }
+
+    /// The text before and after each step that changed it; the last entry is
+    /// the fully transformed text.
+    fn all_stages(&mut self, text: u32, chain: usize) -> Rc<[u32]> {
+        if let Some(s) = self.stages.get(&(text, chain as u32)) {
+            return s.clone();
+        }
+        let rules = self.rules.clone();
+        let (mut cur, mut out) = (text, vec![text]);
+        for t in &rules.chains[chain].steps {
+            if let Some(v) = transform::apply(*t, &self.texts[cur as usize].bytes) {
+                let next = self.intern(&v);
+                if next != cur {
+                    out.push(next);
+                    cur = next;
+                }
+            }
+        }
+        let out: Rc<[u32]> = out.into();
+        self.stages.insert((text, chain as u32), out.clone());
+        out
+    }
+
+    fn scan(&mut self, text: u32) -> Rc<[u64]> {
+        if let Some(b) = &self.texts[text as usize].bits {
+            return b.clone();
+        }
+        let rules = self.rules.clone();
+        let bits: Rc<[u64]> = match &rules.prefilter {
+            None => Rc::from([]),
+            Some(p) => {
+                let mut bits = vec![0u64; p.words];
+                for m in p.ac.find_overlapping_iter(&self.texts[text as usize].bytes[..]) {
+                    for b in &p.bits[m.pattern().as_usize()] {
+                        bits[*b as usize / 64] |= 1 << (b % 64);
+                    }
+                }
+                bits.into()
+            }
+        };
+        self.texts[text as usize].bits = Some(bits.clone());
+        bits
+    }
+
+    fn add_bits(&mut self, union: &mut [u64], text: u32, chain: usize) {
+        let one;
+        let many;
+        let texts: &[u32] = if self.rules.chains[chain].multi {
+            many = self.all_stages(text, chain);
+            &many
+        } else {
+            one = [self.transformed(text, chain)];
+            &one
+        };
+        for t in texts {
+            for (u, b) in union.iter_mut().zip(self.scan(*t).iter()) {
+                *u |= b;
+            }
+        }
+    }
+
+    /// Union, over every value a group of rules looks at, of the rules it could
+    /// match. Exclusions are ignored here, which only errs towards running a rule.
+    fn group_bits(&mut self, group: usize) -> Rc<[u64]> {
+        if let Some(b) = self.groups.get(&group) {
+            return b.clone();
+        }
+        let rules = self.rules.clone();
+        let g = &rules.groups[group];
+        let words = rules.prefilter.as_ref().map_or(0, |p| p.words);
+        let mut union = vec![0u64; words];
+        for t in g.targets.iter().filter(|t| !t.exclude) {
+            if matches!(t.sel, Sel::All) {
+                let key = (t.var as usize, g.chain_id);
+                if !self.unions.contains_key(&key) {
+                    let mut whole = vec![0u64; words];
+                    for n in 0..self.vars[key.0].len() {
+                        let text = self.vals[self.vars[key.0][n] as usize].text;
+                        self.add_bits(&mut whole, text, g.chain_id);
+                    }
+                    self.unions.insert(key, whole.into());
+                }
+                for (u, b) in union.iter_mut().zip(self.unions[&key].iter()) {
+                    *u |= b;
+                }
+            } else {
+                for n in 0..self.vars[t.var as usize].len() {
+                    let v = &self.vals[self.vars[t.var as usize][n] as usize];
+                    if t.sel.matches(&v.key) {
+                        let text = v.text;
+                        self.add_bits(&mut union, text, g.chain_id);
+                    }
+                }
+            }
+        }
+        let union: Rc<[u64]> = union.into();
+        self.groups.insert(group, union.clone());
+        union
+    }
+
+    fn is_excluded(&self, targets: &[Target], rule: Option<u32>, var: Var, key: &[u8]) -> bool {
+        // Excluding ARGS:x also covers the same argument seen through ARGS_GET or ARGS_POST.
+        let same = |a: Var| a == var
+            || (a == Var::Args && matches!(var, Var::ArgsGet | Var::ArgsPost))
+            || (a == Var::ArgsNames && matches!(var, Var::ArgsGetNames | Var::ArgsPostNames));
+        targets.iter().any(|x| x.exclude && same(x.var) && x.sel.matches(key))
+            || rule.is_some_and(|r| self.excluded.iter().any(|(ids, x)| same(x.var) && x.sel.matches(key) && ids.binary_search(&r).is_ok()))
+    }
+
+    fn dynamic(&self, t: &Target) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let last = self.matched.last();
+        match t.var {
+            Var::Tx => match &t.sel {
+                Sel::Key(k) => {
+                    let k = k.to_ascii_lowercase();
+                    self.tx.get(&k).map(|v| (k, v.clone())).into_iter().collect()
+                }
+                sel => {
+                    let mut all: Vec<_> = self.tx.iter().filter(|(k, _)| sel.matches(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+                    all.sort();
+                    all
+                }
+            },
+            Var::MatchedVar => last.map(|m| (vec![], m.value.to_vec())).into_iter().collect(),
+            Var::MatchedVarName => last.map(|m| (vec![], m.name.clone())).into_iter().collect(),
+            Var::MatchedVars => self.matched.iter().map(|m| (m.name.clone(), m.value.to_vec())).collect(),
+            Var::MatchedVarsNames => self.matched.iter().map(|m| (m.name.clone(), m.name.clone())).collect(),
+            _ => vec![],
+        }
+    }
+
+    pub fn expand(&self, m: &Macro) -> Vec<u8> {
+        let mut out = Vec::new();
+        for p in &m.0 {
+            match p {
+                Piece::Text(t) => out.extend_from_slice(t),
+                Piece::Var(Var::Tx, Some(k)) => out.extend_from_slice(self.tx.get(k).map_or(b"", Vec::as_slice)),
+                Piece::Var(v, key) if v.dynamic() => {
+                    let sel = key.clone().map_or(Sel::All, Sel::Key);
+                    if let Some((_, v)) = self.dynamic(&Target { var: *v, sel, count: false, exclude: false }).first() {
+                        out.extend_from_slice(v);
+                    }
+                }
+                Piece::Var(v, key) => {
+                    let hit = self.vars[*v as usize].iter().map(|i| &self.vals[*i as usize])
+                        .find(|x| key.as_ref().is_none_or(|k| k.eq_ignore_ascii_case(&x.key)));
+                    if let Some(x) = hit {
+                        out.extend_from_slice(&self.texts[x.text as usize].bytes);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn test(&self, op: &Op, v: &[u8], caps: &mut Option<Vec<Vec<u8>>>) -> bool {
+        let with = |m: &Macro, f: &dyn Fn(&[u8]) -> bool| match m.literal() {
+            Some(l) => f(l),
+            None => f(&self.expand(m)),
+        };
+        match op {
+            Op::Rx(r) => match caps {
+                None => r.is_match(v),
+                Some(out) => match r.captures(v) {
+                    None => false,
+                    Some(c) => {
+                        *out = c.iter().take(10).map(|g| g.map_or(vec![], |g| g.as_bytes().to_vec())).collect();
+                        true
+                    }
+                },
+            },
+            Op::Str(s) => occurrences(v, s) > 0,
+            Op::Pm(ac, pats) => match ac.find(v) {
+                None => false,
+                Some(m) => {
+                    if let Some(out) = caps {
+                        *out = vec![pats[m.pattern().as_usize()].clone()];
+                    }
+                    true
+                }
+            },
+            Op::StrEq(m) => with(m, &|a| a == v),
+            Op::Contains(m) => with(m, &|a| find(v, a).is_some()),
+            Op::ContainsWord(m) => with(m, &|a| {
+                let word = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+                !a.is_empty() && v.windows(a.len()).enumerate().any(|(i, w)| {
+                    w == a && !word(i.checked_sub(1).and_then(|j| v.get(j))) && !word(v.get(i + a.len()))
+                })
+            }),
+            Op::BeginsWith(m) => with(m, &|a| v.starts_with(a)),
+            Op::EndsWith(m) => with(m, &|a| v.ends_with(a)),
+            Op::Within(m) => with(m, &|a| find(a, v).is_some()),
+            Op::Num(c, m) => with(m, &|a| {
+                let (x, y) = (atoi(v), atoi(a));
+                match c {
+                    Cmp::Eq => x == y,
+                    Cmp::Ge => x >= y,
+                    Cmp::Gt => x > y,
+                    Cmp::Le => x <= y,
+                    Cmp::Lt => x < y,
+                }
+            }),
+            // These three match when validation fails.
+            Op::ByteRange(t) => v.iter().any(|b| !t[*b as usize]),
+            Op::Utf8 => std::str::from_utf8(v).is_err(),
+            Op::UrlEncoding => v.iter().enumerate().any(|(i, b)| {
+                *b == b'%' && !v.get(i + 1..i + 3).is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit))
+            }),
+            Op::IpMatch(nets) => std::str::from_utf8(v).ok().and_then(|s| s.parse().ok())
+                .is_some_and(|ip| nets.iter().any(|n| in_net(ip, n))),
+            Op::SqlI if one_word(v) => false,
+            Op::SqlI => {
+                let r = libinjectionrs::detect_sqli(v);
+                let hit = r.is_injection();
+                if let (true, Some(out)) = (hit, caps.as_mut()) {
+                    *out = vec![r.fingerprint.map(|f| f.to_string().into_bytes()).unwrap_or_default()];
+                }
+                hit
+            }
+            Op::Xss => !one_word(v) && libinjectionrs::detect_xss(v).is_injection(),
+            Op::Always => true,
+            Op::Never => false,
+        }
+    }
+
+    fn run_setvars(&mut self, link: &Link, times: i64) {
+        for s in &link.setvars {
+            match s {
+                SetVar::Unset(k) => {
+                    let k = self.expand(k).to_ascii_lowercase();
+                    self.tx.remove(&k);
+                }
+                SetVar::Set(k, v) => {
+                    let (k, v) = (self.expand(k).to_ascii_lowercase(), self.expand(v));
+                    self.tx.insert(k, v);
+                }
+                SetVar::Add(k, v, sign) => {
+                    let (k, v) = (self.expand(k).to_ascii_lowercase(), atoi(&self.expand(v)));
+                    let old = self.tx.get(&k).map_or(0, |o| atoi(o));
+                    self.tx.insert(k, old.saturating_add(v.saturating_mul(*sign).saturating_mul(times)).to_string().into_bytes());
+                }
+            }
+        }
+    }
+
+    /// Apply one match: remember it, set captures, run the link's variables.
+    fn on_match(&mut self, link: &Link, name: Vec<u8>, value: Bytes, caps: Option<Vec<Vec<u8>>>) {
+        let times = match &link.op {
+            _ if !link.count => 1,
+            Op::Rx(r) => r.find_iter(&value).count() as i64,
+            Op::Str(s) => occurrences(&value, s) as i64,
+            _ => 1,
+        };
+        self.matched.push(Matched { name, value });
+        if link.capture {
+            let caps = caps.unwrap_or_default();
+            for i in 0..10u8 {
+                match caps.get(i as usize) {
+                    Some(c) => self.tx.insert(vec![b'0' + i], c.clone()),
+                    None => self.tx.remove(&[b'0' + i][..]),
+                };
+            }
+        }
+        self.run_setvars(link, times);
+    }
+
+    fn eval_link(&mut self, rule: &Rule, link: &Link) -> bool {
+        if link.targets.is_empty() {
+            self.run_setvars(link, 1);
+            return true;
+        }
+        let previous = std::mem::take(&mut self.matched);
+        // Dynamic targets of this link refer to the previous link's matches.
+        let mut dynamic: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        self.matched = previous;
+        for t in link.targets.iter().filter(|t| !t.exclude) {
+            if t.count {
+                let n = if t.var.dynamic() {
+                    self.dynamic(t).len()
+                } else {
+                    self.vars[t.var as usize].iter().filter(|i| t.sel.matches(&self.vals[**i as usize].key)).count()
+                };
+                let mut name = b"&".to_vec();
+                name.extend_from_slice(t.var.name().as_bytes());
+                dynamic.push((name, n.to_string().into_bytes()));
+            } else if t.var.dynamic() {
+                for (k, v) in self.dynamic(t) {
+                    if !self.is_excluded(&link.targets, Some(rule.id), t.var, &k) {
+                        let mut name = t.var.name().as_bytes().to_vec();
+                        if t.var == Var::Tx {
+                            name.push(b':');
+                            name.extend_from_slice(&k);
+                        } else if t.var == Var::MatchedVars && !k.is_empty() {
+                            name = k;
+                        }
+                        dynamic.push((name, v));
+                    }
+                }
+            }
+        }
+        let keep = self.matched.len();
+        let mut any = false;
+
+        for t in link.targets.iter().filter(|t| !t.exclude && !t.count && !t.var.dynamic()) {
+            for n in 0..self.vars[t.var as usize].len() {
+                let id = self.vars[t.var as usize][n];
+                let key = self.vals[id as usize].key.clone();
+                if !t.sel.matches(&key) || self.is_excluded(&link.targets, Some(rule.id), t.var, &key) {
+                    continue;
+                }
+                let name = || {
+                    let mut name = t.var.name().as_bytes().to_vec();
+                    if !key.is_empty() {
+                        name.push(b':');
+                        name.extend_from_slice(&key);
+                    }
+                    name
+                };
+                let text = self.vals[id as usize].text;
+                if link.multi {
+                    for stage in self.all_stages(text, link.chain_id).iter() {
+                        if let Some(bit) = link.bit {
+                            if self.scan(*stage)[bit / 64] >> (bit % 64) & 1 == 0 {
+                                continue;
+                            }
+                        }
+                        let v = self.texts[*stage as usize].bytes.clone();
+                        let mut caps = link.capture.then(Vec::new);
+                        if self.test(&link.op, &v, &mut caps) != link.negate {
+                            any = true;
+                            self.on_match(link, name(), v, caps);
+                        }
+                    }
+                    continue;
+                }
+                let text = self.transformed(text, link.chain_id);
+                if let Some(bit) = link.bit {
+                    if self.scan(text)[bit / 64] >> (bit % 64) & 1 == 0 {
+                        continue;
+                    }
+                }
+                let v = self.texts[text as usize].bytes.clone();
+                let mut caps = link.capture.then(Vec::new);
+                if self.test(&link.op, &v, &mut caps) != link.negate {
+                    any = true;
+                    self.on_match(link, name(), v, caps);
+                }
+            }
+        }
+        for (name, raw) in dynamic {
+            let raw: Bytes = raw.into();
+            let all = stages(&raw, &link.transforms);
+            let from = if link.multi { 0 } else { all.len() - 1 };
+            for v in &all[from..] {
+                let mut caps = link.capture.then(Vec::new);
+                if self.test(&link.op, v, &mut caps) != link.negate {
+                    any = true;
+                    self.on_match(link, name.clone(), v.clone(), caps);
+                }
+            }
+        }
+        if any {
+            self.matched.drain(..keep);
+        }
+        any
+    }
+
+    fn run_ctls(&mut self, link: &Link) {
+        for c in &link.ctls {
+            match c {
+                Ctl::Engine(m) => self.mode = *m,
+                Ctl::Remove(_, ids) => self.removed.extend(ids.iter()),
+                Ctl::RemoveTarget(_, ids, t) => self.excluded.push((ids.clone(), t.clone())),
+                Ctl::BodyProcessor(p) => {
+                    self.processor = Some(*p);
+                    let name: &[u8] = match p {
+                        Processor::Urlencoded => b"URLENCODED",
+                        Processor::Multipart => b"MULTIPART",
+                        Processor::Json => b"JSON",
+                        Processor::Xml => b"XML",
+                    };
+                    self.set(Var::ReqbodyProcessor, name);
+                    // The variable changed within a phase, so what the
+                    // prefilter found out about it no longer holds.
+                    self.groups.clear();
+                    self.unions.clear();
+                }
+                Ctl::ForceBody(b) => self.force_body = *b,
+                Ctl::BodyAccess(b) => self.body_access = *b,
+                Ctl::RespBodyAccess(b) => self.resp_access = *b,
+                Ctl::Nothing => {}
+            }
+        }
+    }
+
+    fn prepare(&mut self, phase: usize) {
+        self.groups.clear();
+        self.unions.clear();
+        if phase == 1 {
+            let ct = self.content_type.to_ascii_lowercase();
+            let p: &[u8] = if ct.starts_with(b"application/x-www-form-urlencoded") {
+                b"URLENCODED"
+            } else if ct.starts_with(b"multipart/form-data") {
+                b"MULTIPART"
+            } else {
+                b""
+            };
+            self.set(Var::ReqbodyProcessor, p);
+        }
+        for v in [Var::ReqbodyError, Var::ReqbodyProcError, Var::MultipartStrictError, Var::MultipartUnmatched, Var::FilesCombinedSize] {
+            if self.vars[v as usize].is_empty() {
+                self.set(v, b"0");
+            }
+        }
+        let size: usize = self.vars[Var::Args as usize].iter().map(|i| {
+            let v = &self.vals[*i as usize];
+            v.key.len() + self.texts[v.text as usize].bytes.len()
+        }).sum();
+        self.set(Var::ArgsCombinedSize, size.to_string().as_bytes());
+    }
+
+    /// Runs one phase (1 to 5). Returns true if the request must be stopped.
+    pub fn run(&mut self, phase: usize) -> bool {
+        if self.mode == Mode::Off || (self.verdict.is_some() && phase != 5) || (self.allow_all && phase != 5)
+            || (self.allow_request && phase <= 2)
+        {
+            return false;
+        }
+        self.prepare(phase);
+        let rules = self.rules.clone();
+        let items = &rules.phases[phase - 1];
+        let mut i = 0;
+        while i < items.len() {
+            let Item::Rule(rule) = &items[i] else {
+                i += 1;
+                continue;
+            };
+            i += 1;
+            #[cfg(feature = "trace")]
+            let _timer = Timer(std::time::Instant::now(), rule.id, &mut self.trace);
+            // Cheapest test first: can any value contain what this rule needs?
+            if let Some(bit) = rule.links[0].bit {
+                if self.group_bits(rule.links[0].group)[bit / 64] >> (bit % 64) & 1 == 0 {
+                    continue;
+                }
+            }
+            if !self.removed.is_empty() && self.removed.contains(&rule.id) {
+                continue;
+            }
+            self.matched.clear();
+            if !rule.links.iter().all(|l| self.eval_link(rule, l)) {
+                continue;
+            }
+            let before = self.mode;
+            for l in &rule.links {
+                self.run_ctls(l);
+            }
+            if self.mode == Mode::Off && before != Mode::Off {
+                return false;
+            }
+            let action = match &rule.disruptive {
+                Disruptive::Deny => Some(Action::Deny(rule.status)),
+                Disruptive::Drop => Some(Action::Drop),
+                Disruptive::Redirect(u) => Some(Action::Redirect(rule.status, u.clone())),
+                _ => None,
+            };
+            let blocks = action.is_some() && self.mode == Mode::On && phase != 5;
+            if rule.log && self.hits.len() < 200 {
+                let hit = Hit {
+                    rule: rule.id, phase, severity: rule.severity, msg: self.expand(&rule.msg),
+                    data: self.expand(&rule.logdata), var: self.matched.last().map(|m| m.name.clone()).unwrap_or_default(),
+                    blocked: blocks,
+                };
+                self.hits.push(hit);
+            }
+            if let Some(action) = action {
+                let v = Verdict { rule: rule.id, action };
+                if blocks {
+                    self.verdict = Some(v);
+                    return true;
+                }
+                self.would.get_or_insert(v);
+            }
+            match rule.disruptive {
+                Disruptive::Allow(AllowScope::Phase) => return false,
+                Disruptive::Allow(AllowScope::Request) => {
+                    self.allow_request = true;
+                    return false;
+                }
+                Disruptive::Allow(AllowScope::All) => {
+                    self.allow_all = true;
+                    return false;
+                }
+                _ => {}
+            }
+            if rule.skip_after.is_some() {
+                i = rule.jump;
+            }
+            let mut skip = rule.skip;
+            while skip > 0 && i < items.len() {
+                if matches!(items[i], Item::Rule(_)) {
+                    skip -= 1;
+                }
+                i += 1;
+            }
+        }
+        false
+    }
+
+    pub fn remote(&self) -> Option<IpAddr> {
+        self.remote
+    }
+}
+
+#[cfg(feature = "trace")]
+struct Timer(std::time::Instant, u32, *mut HashMap<u32, u128>);
+#[cfg(feature = "trace")]
+impl Drop for Timer {
+    fn drop(&mut self) {
+        // SAFETY: the map lives in the transaction that created this timer.
+        unsafe { *(*self.2).entry(self.1).or_default() += self.0.elapsed().as_nanos() }
+    }
+}
+
+/// The value before and after each transformation that changed it; the last
+/// entry is the fully transformed value.
+fn stages(raw: &Bytes, ts: &[T]) -> Vec<Bytes> {
+    let mut out = vec![raw.clone()];
+    for t in ts {
+        let cur = out.last().expect("never empty");
+        if let Some(v) = transform::apply(*t, cur) {
+            if v[..] != cur[..] {
+                out.push(v.into());
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fired(rules: &str, uri: &str) -> Vec<u32> {
+        let mut p = Parser::default();
+        p.text(&format!("SecRuleEngine DetectionOnly\n{rules}"), ".".as_ref(), "t").unwrap();
+        let mut t = Tx::new(Rc::new(p.finish().unwrap()), None);
+        t.request_line(b"GET", uri.as_bytes(), b"HTTP/1.1", b"");
+        t.request_header(b"Content-Type", b"application/json");
+        t.run(1);
+        t.run(2);
+        t.hits.iter().map(|h| h.rule).collect()
+    }
+
+    #[test]
+    fn body_processor_set_by_ctl_is_seen_by_later_rules() {
+        let rules = r#"SecRule REQBODY_PROCESSOR "@rx XML" "id:1,phase:1,pass,log"
+SecRule REQUEST_HEADERS:Content-Type "@rx application/json" "id:2,phase:1,pass,nolog,ctl:requestBodyProcessor=JSON"
+SecRule REQBODY_PROCESSOR "@rx JSON" "id:3,phase:1,pass,log""#;
+        assert_eq!(fired(rules, "/"), [3]);
+    }
+
+    /// Same as ModSecurity 3.0.16: `&` counts what is there, exclusions or not.
+    /// Otherwise excluding a header would make "header is missing" rules fire.
+    #[test]
+    fn counting_ignores_exclusions() {
+        assert_eq!(fired(r#"SecRule &ARGS|!ARGS:csrf "@gt 0" "id:1,phase:2,pass,log""#, "/?csrf=1"), [1]);
+        let missing = r#"SecRule &REQUEST_HEADERS:Content-Type|!REQUEST_HEADERS:Content-Type "@eq 0" "id:1,phase:2,pass,log""#;
+        assert_eq!(fired(missing, "/"), []);
+    }
+
+    /// Same as ModSecurity 3.0.16: setvar belongs to its own link of a chain and
+    /// runs once per match, whether or not the later links match.
+    #[test]
+    fn setvar_in_a_chain_runs_when_its_link_matches() {
+        let rules = r#"SecRule ARGS "@rx union" "id:1,phase:2,pass,nolog,chain,setvar:tx.s=+5"
+  SecRule ARGS "@rx nothing" "t:none"
+SecRule TX:s "@eq 10" "id:2,phase:2,pass,log""#;
+        assert_eq!(fired(rules, "/?a=union&b=union"), [2]);
+    }
+
+    #[test]
+    fn single_words_are_never_injections() {
+        let words = "select union insert delete update drop or and not null sleep benchmark waitfor exec sp_password like \
+            between having group order by from where case when then else end true false 0x41 1e5 0b11 x n b u user version \
+            onerror onload script javascript style iframe svg xmlns data src href formaction a1 1a _ __ 1_1 information_schema";
+        let all: Vec<&str> = words.split_ascii_whitespace().collect();
+        for a in &all {
+            for b in &all {
+                for w in [a.to_string(), format!("{a}{b}"), format!("{a}_{b}"), format!("1{a}{b}2"), format!("{a}{b}").to_uppercase()] {
+                    assert!(super::one_word(w.as_bytes()));
+                    assert!(!libinjectionrs::detect_sqli(w.as_bytes()).is_injection(), "{w}");
+                    assert!(!libinjectionrs::detect_xss(w.as_bytes()).is_injection(), "{w}");
+                }
+            }
+        }
+    }
+}
