@@ -432,7 +432,12 @@ fn event(e: &Event, tx: Option<&Tx>, hits: usize) -> String {
         o.push_str("\"rules\":[");
         for h in tx.hits.iter().take(hits) {
             let _ = write!(o, "{{\"id\":{},", h.rule);
-            json(&mut o, "in", &h.var, 100);
+            // In ARGS_NAMES:x and the like, x is the matched value itself.
+            let place = match h.var.iter().position(|b| *b == b':') {
+                Some(n) if h.var[..n].ends_with(b"_NAMES") => &h.var[..n],
+                _ => &h.var[..],
+            };
+            json(&mut o, "in", place, 100);
             o.pop();
             o.push_str("},");
         }

@@ -38,6 +38,11 @@ impl List {
                 continue;
             }
             let (ip, bits) = crate::seclang::parse_net(net).map_err(|e| format!("line {}: {e}", n + 1))?;
+            // ::ffff:a.b.c.d is another way to write an IPv4 address.
+            let (ip, bits) = match ip {
+                IpAddr::V6(a) if bits >= 96 => a.to_ipv4_mapped().map_or((ip, bits), |a| (a.into(), bits - 96)),
+                _ => (ip, bits),
+            };
             let max = if ip.is_ipv4() { 32 } else { 128 };
             let rest = if bits == 0 && max == 128 { u128::MAX } else { (1 << (max - bits as u32)) - 1 };
             let from = number(ip) & !rest;
@@ -78,6 +83,15 @@ mod tests {
         }
         assert_eq!(l.add("192.0.2.1\n192.0.2.300").unwrap_err(), "line 2: bad network 192.0.2.300");
         assert!(l.add("192.0.2.0/33").is_err());
+    }
+
+    #[test]
+    fn mapped_addresses_are_ipv4() {
+        let mut l = List::default();
+        l.add("::ffff:192.0.2.0/120\n::ffff:198.51.100.7").unwrap();
+        for (ip, want) in [("::ffff:192.0.2.9", true), ("::ffff:198.51.100.7", true), ("::ffff:198.51.100.8", false), ("::192.0.2.9", false)] {
+            assert_eq!(l.has(ip.parse().unwrap()), want, "{ip}");
+        }
     }
 
     #[test]

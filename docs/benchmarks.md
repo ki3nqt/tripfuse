@@ -25,11 +25,13 @@ The table above is from tripfuse 0.2.0. The following is from another machine, a
 
 | Requests per second | no engine | NAXSI | tripfuse, NAXSI rules | tripfuse, CRS, before | tripfuse, CRS, now |
 |---|---|---|---|---|---|
-| GET | 62,362 | 35,721 | 32,718 | 4,111 | 4,457 |
-| GET, 6 parameters | 62,964 | 26,660 | 27,372 | 3,115 | 3,635 |
-| POST JSON, 2.4 kB | 56,887 | 3,114 | 6,464 | 554 | 855 |
-| POST form, 9.3 kB | 51,645 | 1,214 | 12,630 | 950 | 1,365 |
-| GET, SQL injection | 63,242 | 29,175 | 27,037 | 3,404 | 3,775 |
+| GET | 62,362 | 35,721 | 32,348 | 4,111 | 4,457 |
+| GET, 6 parameters | 62,964 | 26,660 | 27,520 | 3,115 | 3,635 |
+| POST JSON, 2.4 kB | 56,887 | 3,114 | 6,214 | 554 | 855 |
+| POST form, 9.3 kB | 51,645 | 1,214 | 12,188 | 950 | 1,365 |
+| GET, SQL injection | 63,242 | 29,175 | 25,505 | 3,404 | 3,775 |
+
+The columns for no engine, NAXSI and "before" are from a run earlier the same day, the other two from after the change. The script is not in the repository yet; `bench.py` does not know NAXSI.
 
 For the two columns with NAXSI rules the limits were set so high that nothing was refused, so both engines did all their work. With ordinary limits NAXSI stops earlier than tripfuse: it refused the JSON body 14,547 times a second, tripfuse 7,082 times.
 

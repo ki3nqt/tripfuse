@@ -16,7 +16,7 @@ Everything here runs before the rules or not at all on clean traffic. Refusing a
 
 | | Part | State and result of the discussion |
 |---|---|---|
-| 1 | One JSON event per decision | **Built.** Through nginx's own buffered access log instead of a writer of our own, as Gemini proposed. No values, no query |
+| 1 | One JSON event per decision | **Built.** Through nginx's own buffered access log instead of a writer of our own, as Gemini proposed. No matched values, no query |
 | 2 | Allow and deny lists | **Built.** Checked before the engine starts. An allowed client is exempt from holds, never from rules |
 | 3 | Decoys with content and a traceable credential | Next. See below |
 | 4 | Kinds of agents | Name, kind (search, training, assistant, tool, scanner), policy for each. Results: verified by signature, verified by address, claimed only, impostor |

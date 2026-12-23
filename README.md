@@ -107,7 +107,7 @@ access_log logs/tripfuse.json tripfuse_json buffer=64k flush=1s if=$tripfuse_log
 {"time":"2026-01-01T12:00:00+00:00","client":"192.0.2.1","method":"GET","host":"shop.example","path":"/a","status":403,"action":"blocked","reason":"rule","score":5,"rules":[{"id":942100,"in":"ARGS:q"}],"rules_total":2}
 ```
 
-`action` is `blocked`, `detected` or `passed`. `reason` is `rule`, `denied` (deny list), `decoy`, `held`, `key_exchange`, `size` or `error`. `agent` and `post_quantum` appear when known. The event names the places where rules matched, never the values, and leaves out the query, because both can hold personal data. At most 16 rules are listed; `rules_total` has the full number. Use `escape=none`: the object is escaped already.
+`action` is `blocked`, `detected` or `passed`. `reason` is `rule`, `denied` (deny list), `decoy`, `held`, `key_exchange`, `size` or `error`. `agent` and `post_quantum` appear when known. The event names the places where rules matched instead of the values, and leaves out the query, because both can hold personal data. Names of parameters, cookies and paths come from the client, though: a cookie sent without a name appears with its text as the name. At most 16 rules are listed; `rules_total` has the full number. Use `escape=none`: the object is escaped already.
 
 ### NAXSI rules
 
