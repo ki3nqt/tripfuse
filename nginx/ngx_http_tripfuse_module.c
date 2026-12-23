@@ -1,5 +1,5 @@
 /*
- * nginx module for the tripfuse WAF engine.
+ * nginx module for the tripfuse request inspection engine.
  *
  * Request:  access phase  -> phase 1, read body, phase 2
  * Response: header filter -> phase 3; body filter -> phase 4 (body held back)

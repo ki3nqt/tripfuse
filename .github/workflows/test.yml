@@ -19,7 +19,7 @@ jobs:
       - run: PYTHONPATH=src python -m unittest discover -s tests
         working-directory: controller
 
-  waf:
+  engine:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false

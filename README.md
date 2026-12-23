@@ -1,10 +1,10 @@
 # tripfuse
 
-**An open-source web application firewall engine that runs inside nginx.** It uses the rules you already know, OWASP CRS and NAXSI, and adds what they were not made for: telling legitimate AI agents from hostile ones, and keeping an eye on post-quantum TLS.
+**An open-source request inspection engine that runs inside nginx.** It finds and refuses attacks before they reach your application. It uses the rules you already know, OWASP CRS and NAXSI, and adds what they were not made for: telling legitimate AI agents from hostile ones, and keeping an eye on post-quantum TLS.
 
 > **Status: alpha, for testing only.** All official CRS tests pass, but only AI agents have reviewed the code so far, and it has never run in production. Use `tripfuse detect;`, which reports and never blocks. The [plan for 0.3](docs/plans/0.3.md) says what is missing.
 
-## Why another WAF
+## Why another engine
 
 nginx users mostly choose between ModSecurity, which runs almost every rule on every request, and NAXSI, which is light but has its own rule format. Neither says anything about automated clients beyond matching a `User-Agent`, which anyone can copy. tripfuse tries to close these gaps:
 
@@ -35,7 +35,7 @@ Everything happens in the nginx worker, without another process or network hop. 
 
 OWASP CRS 4.32.0, official regression tests: **5,478 of 5,478** pass with [our runner](tests/crs/run.py).
 
-| Request | no WAF | tripfuse | ModSecurity |
+| Request | no engine | tripfuse | ModSecurity |
 |---|---|---|---|
 | GET | 78,451/s, 0.01 ms | 2,845/s, 0.39 ms | 723/s, 1.52 ms |
 | GET, 6 parameters | 65,358/s, 0.05 ms | 2,143/s, 0.34 ms | 507/s, 2.00 ms |
@@ -105,7 +105,7 @@ CheckRule "$XSS >= 8" BLOCK;
 
 ## Known limits
 
-- **Rules only find what they describe.** A WAF reduces risk; it does not repair an application.
+- **Rules only find what they describe.** Inspecting requests reduces risk; it does not repair an application.
 - **CPU.** Inspection happens in the nginx worker. A request with a large body takes milliseconds during which that worker does nothing else, so keep `SecRequestBodyLimit` low.
 - **Shared addresses.** Behaviour is counted per IPv4 address or IPv6 /64. People behind one address are held together.
 - **Many addresses.** An attacker who spreads requests thinly stays below the behaviour limits. Rules and decoys still work.

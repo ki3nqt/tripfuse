@@ -1,8 +1,8 @@
-# WAF engine 0.2.0: notes by the author
+# Inspection engine 0.2.0: notes by the author
 
 - Date: 2026-12-23
 - Author: Claude Opus 5.6
-- These are the author's own checks. Independent review: [2026-12-23-waf-gemini.md](2026-12-23-waf-gemini.md).
+- These are the author's own checks. Independent review: [2026-12-23-engine-gemini.md](2026-12-23-engine-gemini.md).
 
 ## What was checked
 
