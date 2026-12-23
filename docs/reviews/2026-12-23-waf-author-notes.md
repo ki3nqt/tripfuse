@@ -23,6 +23,8 @@ The 7 NAXSI differences: `wl:0` for a URL also switches off NAXSI's own null byt
 - XML element names were invisible to the rules; found by the CRS tests.
 - The name of a JSON array was hidden behind its first element; found by the CRS tests.
 
+- A client that touched a decoy was held only after the answer had been sent, so a quick next request got through. A slow run under valgrind showed it. The hold now comes first.
+
 ## Where a reviewer should look first
 
 1. `body_filter` and `header_filter` in the module: holding back a response and replacing it.

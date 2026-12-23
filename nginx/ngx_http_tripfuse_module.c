@@ -324,8 +324,39 @@ tracker_check(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
 }
 
 
+/* A decoy was touched: hold the client before it gets an answer, so that its
+ * next request, perhaps in another worker, already meets the hold. */
+static void
+tracker_hold(ngx_http_request_t *r, loc_conf_t *conf)
+{
+    u_char            addr[16];
+    client_t         *c;
+    ngx_uint_t        newly = 0;
+    tracker_conf_t   *t = conf->tracker;
+    ngx_slab_pool_t  *pool;
+
+    if (t == NULL || t->zone == NULL || !client_addr(r, addr)) {
+        return;
+    }
+    pool = (ngx_slab_pool_t *) t->zone->shm.addr;
+
+    ngx_shmtx_lock(&pool->mutex);
+    c = client_find(t, addr, 1);
+    if (c != NULL && c->held_until <= ngx_time()) {
+        c->held_until = ngx_time() + t->hold;
+        newly = 1;
+    }
+    ngx_shmtx_unlock(&pool->mutex);
+
+    if (newly) {
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0, "tripfuse: client %s for %T s: decoy touched",
+                      conf->mode == MODE_ON ? "held" : "would be held", t->hold);
+    }
+}
+
+
 /*
- * After the response. A decoy touch holds the client at once. Otherwise two of
+ * After the response. Two of
  * three signals are needed: many different paths, many errors, several rule
  * hits. A verified agent may crawl widely, so its path count does not add up.
  * A hold always expires by itself.
@@ -366,7 +397,7 @@ tracker_update(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx, ngx_uint_t h
     c->hits += (hit != 0);
     paths = count_paths(c);
     signals = (paths >= t->paths) + (c->errors >= t->errors) + (c->hits >= t->hits);
-    if ((ctx->decoy || signals >= 2) && c->held_until <= now) {
+    if (signals >= 2 && c->held_until <= now) {
         c->held_until = now + t->hold;
         newly = 1;
     }
@@ -376,9 +407,8 @@ tracker_update(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx, ngx_uint_t h
 
     if (newly) {
         ngx_log_error(NGX_LOG_WARN, r->connection->log, 0,
-                      "tripfuse: client %s for %T s: %s, %ui paths, %ui errors, %ui rule hits in %T s",
+                      "tripfuse: client %s for %T s: machine-like probing, %ui paths, %ui errors, %ui rule hits in %T s",
                       conf->mode == MODE_ON ? "held" : "would be held", t->hold,
-                      ctx->decoy ? "decoy touched" : "machine-like probing",
                       paths, signals, hit, t->window);
     }
 }
@@ -740,6 +770,9 @@ access_handler(ngx_http_request_t *r)
     if (ctx == NULL) {
         if (start(r, conf, &ctx) != NGX_OK) {
             return engine_failed(r, conf, ctx);
+        }
+        if (ctx->decoy && !ctx->client_held) {
+            tracker_hold(r, conf);
         }
         if (conf->mode == MODE_ON) {
             if (ctx->client_held) {
