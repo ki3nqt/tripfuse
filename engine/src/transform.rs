@@ -53,6 +53,70 @@ pub fn parse(name: &str) -> Option<T> {
     })
 }
 
+/// Can a text that contains `b` come out of `t` changed? False only if this
+/// byte alone never makes a difference. Transformations that change (nearly)
+/// everything are in ALWAYS instead.
+const fn matters(t: T, b: u8) -> bool {
+    let space = matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c);
+    match t {
+        T::Lowercase => b.is_ascii_uppercase(),
+        T::Uppercase => b.is_ascii_lowercase(),
+        T::UrlDecode | T::UrlDecodeUni => matches!(b, b'%' | b'+'),
+        T::HtmlEntityDecode => b == b'&',
+        T::JsDecode | T::CssDecode | T::EscapeSeqDecode => b == b'\\',
+        T::Utf8ToUnicode => !b.is_ascii(),
+        T::RemoveNulls | T::ReplaceNulls => b == 0,
+        T::RemoveWhitespace => space || b == 0xa0,
+        T::CompressWhitespace | T::Trim | T::TrimLeft | T::TrimRight => space,
+        T::ReplaceComments => b == b'*',
+        T::RemoveComments | T::RemoveCommentsChar => matches!(b, b'*' | b'-' | b'#'),
+        T::CmdLine => space || b.is_ascii_uppercase() || matches!(b, b'"' | b'\'' | b'\\' | b'^' | b',' | b';'),
+        T::NormalizePath => matches!(b, b'/' | b'.'),
+        T::NormalizePathWin => matches!(b, b'/' | b'.' | b'\\'),
+        T::SqlHexDecode => matches!(b, b'x' | b'X'),
+        T::HexEncode | T::HexDecode | T::Base64Decode | T::Base64DecodeExt | T::Base64Encode | T::Length | T::Sha1 | T::Md5 | T::UrlEncode => true,
+    }
+}
+
+const ALL: [T; COUNT] = [
+    T::Lowercase, T::Uppercase, T::UrlDecode, T::UrlDecodeUni, T::HtmlEntityDecode, T::JsDecode, T::CssDecode,
+    T::Utf8ToUnicode, T::RemoveNulls, T::ReplaceNulls, T::RemoveWhitespace, T::CompressWhitespace,
+    T::ReplaceComments, T::RemoveComments, T::RemoveCommentsChar, T::CmdLine, T::NormalizePath,
+    T::NormalizePathWin, T::EscapeSeqDecode, T::HexEncode, T::HexDecode, T::SqlHexDecode, T::Base64Decode,
+    T::Base64DecodeExt, T::Base64Encode, T::Length, T::Sha1, T::Md5, T::Trim, T::TrimLeft, T::TrimRight, T::UrlEncode,
+];
+
+/// Set of transformations, one bit each.
+pub type Steps = u32;
+
+pub fn bit(t: T) -> Steps {
+    1 << t as u32
+}
+
+const ALWAYS: Steps = 1 << T::HexEncode as u32 | 1 << T::HexDecode as u32 | 1 << T::Base64Decode as u32 | 1 << T::Base64DecodeExt as u32
+    | 1 << T::Base64Encode as u32 | 1 << T::Length as u32 | 1 << T::Sha1 as u32 | 1 << T::Md5 as u32 | 1 << T::UrlEncode as u32;
+
+static MATTERS: [Steps; 256] = {
+    let mut table = [0; 256];
+    let mut b = 0;
+    while b < 256 {
+        let mut n = 0;
+        while n < COUNT {
+            if matters(ALL[n], b as u8) {
+                table[b] |= 1 << ALL[n] as u32;
+            }
+            n += 1;
+        }
+        b += 1;
+    }
+    table
+};
+
+/// The transformations that may change this text. All others leave it alone.
+pub fn may_change(s: &[u8]) -> Steps {
+    s.iter().fold(ALWAYS, |m, b| m | MATTERS[*b as usize])
+}
+
 fn hex(b: u8) -> Option<u8> {
     (b as char).to_digit(16).map(|d| d as u8)
 }
@@ -633,6 +697,54 @@ pub fn trim_blank(mut s: &[u8]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_cannot_change_a_text_does_not() {
+        let mut x = 7u32;
+        let mut random = |n: usize| {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (x >> 12) as usize % n
+        };
+        let pieces: [&[u8]; 34] = [b"a", b"Z", b"0", b"0x41", b"0X", b"%41", b"+", b"&lt;", b"&", b"\\x41", b"\\", b"\xc3\xa9", b"\xc2\xa0", b"\0", b" ", b"  ",
+            b"\t", b"\x0b", b"\n", b"/*", b"*/", b"--", b"<!--", b"-->", b"#", b"\"", b"'", b"^", b",", b";", b"(", b"/", b"..", b"."];
+        let mut skipped = [0; COUNT];
+        for _ in 0..200_000 {
+            let few = [random(34), random(34), random(34)];
+            let s = (0..random(7)).map(|_| pieces[few[random(3)]]).collect::<Vec<_>>().concat();
+            let may = may_change(&s);
+            for t in ALL.into_iter().filter(|t| may & bit(*t) == 0) {
+                skipped[t as usize] += 1;
+                assert!(apply(t, &s).is_none_or(|out| out == s), "{t:?} changes {s:?}");
+            }
+        }
+        for t in ALL {
+            assert_eq!(skipped[t as usize] == 0, ALWAYS & bit(t) != 0, "{t:?}");
+        }
+    }
+
+    /// The table speaks about single bytes, so try all of them, all pairs, and
+    /// longer texts made of nothing but bytes that should not matter.
+    #[test]
+    fn bytes_that_do_not_matter_do_not() {
+        let mut x = 11u32;
+        for t in ALL.into_iter().filter(|t| ALWAYS & bit(*t) == 0) {
+            let idle: Vec<u8> = (0..=255).filter(|b| MATTERS[*b as usize] & bit(t) == 0).collect();
+            assert!(!idle.is_empty() && idle.len() < 256, "{t:?}");
+            let same = |s: &[u8]| assert!(apply(t, s).is_none_or(|out| out == s), "{t:?} changes {s:?}");
+            same(b"");
+            for a in &idle {
+                same(&[*a]);
+                idle.iter().for_each(|b| same(&[*a, *b]));
+            }
+            for n in 0..20_000 {
+                let s: Vec<u8> = (0..3 + n % 40).map(|_| {
+                    x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    idle[(x >> 12) as usize % idle.len()]
+                }).collect();
+                same(&s);
+            }
+        }
+    }
 
     #[test]
     fn known_answers() {

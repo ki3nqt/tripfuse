@@ -63,19 +63,31 @@ fn corpus(dir: &str) -> Vec<Vec<u8>> {
 #[test]
 fn prefilter_changes_nothing() {
     let Ok(dir) = std::env::var("CRS_DIR") else { return eprintln!("CRS_DIR not set, skipped") };
-    let (fast, slow) = (load(&dir, true), load(&dir, false));
-    let corpus = corpus(&dir);
-    assert!(corpus.len() > 2000);
-    let mut x = 0x9e3779b97f4a7c15u64;
-    let mut rng = move |n: usize| {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        (x >> 20) as usize % n.max(1)
-    };
-    let mut seen = std::collections::HashSet::new();
     let rounds: usize = std::env::var("ROUNDS").ok().and_then(|r| r.parse().ok()).unwrap_or(1);
-    for round in 0..rounds {
+    let threads = rounds.min(4);
+    let seen: std::collections::HashSet<u32> = std::thread::scope(|s| {
+        let dir = &dir;
+        let all: Vec<_> = (0..threads).map(|t| s.spawn(move || compare(dir, (t..rounds).step_by(threads)))).collect();
+        all.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    });
+    eprintln!("{rounds} rounds, {} different rules matched", seen.len());
+    assert!(seen.len() > 200);
+}
+
+/// The rules that matched in these rounds.
+fn compare(dir: &str, rounds: impl Iterator<Item = usize>) -> std::collections::HashSet<u32> {
+    let (fast, slow) = (load(dir, true), load(dir, false));
+    let corpus = corpus(dir);
+    assert!(corpus.len() > 2000);
+    let mut seen = std::collections::HashSet::new();
+    for round in rounds {
+        let mut x = 0x9e3779b97f4a7c15u64.wrapping_mul(round as u64 + 1);
+        let mut rng = move |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) as usize % n.max(1)
+        };
         for (i, base) in corpus.iter().enumerate() {
             let mut p = base.clone();
             if round > 0 {
@@ -98,6 +110,5 @@ fn prefilter_changes_nothing() {
             seen.extend(s.iter().map(|h| h.0));
         }
     }
-    eprintln!("{} payloads x {rounds}, {} different rules matched", corpus.len(), seen.len());
-    assert!(seen.len() > 200);
+    seen
 }

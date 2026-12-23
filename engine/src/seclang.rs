@@ -234,6 +234,8 @@ pub struct Prefilter {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Chain {
     pub steps: Vec<T>,
+    /// The same as a set.
+    pub all: transform::Steps,
     /// multiMatch: every intermediate value counts, not only the last.
     pub multi: bool,
 }
@@ -987,7 +989,7 @@ impl Parser {
                         .ok_or_else(|| format!("rule {}: skipAfter:{m} has no marker after it", rule.id))?;
                 }
                 for link in &mut rule.links {
-                    link.chain_id = *chain_index.entry(Chain { steps: link.transforms.clone(), multi: link.multi }).or_insert_with_key(|c| {
+                    link.chain_id = *chain_index.entry(Chain { steps: link.transforms.clone(), all: link.transforms.iter().fold(0, |a, t| a | transform::bit(*t)), multi: link.multi }).or_insert_with_key(|c| {
                         chains.push(c.clone());
                         chains.len() - 1
                     });

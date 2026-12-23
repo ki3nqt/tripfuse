@@ -25,6 +25,7 @@ struct Text {
     bits: Option<Rc<[u64]>>,
     /// Searched for planted values.
     searched: bool,
+    may_change: transform::Steps,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -181,7 +182,8 @@ impl Tx {
         let bytes: Bytes = bytes.into();
         let i = self.texts.len() as u32;
         self.index.insert(bytes.clone(), i);
-        self.texts.push(Text { bytes, bits: None, searched: false });
+        let may_change = transform::may_change(&bytes);
+        self.texts.push(Text { bytes, bits: None, searched: false, may_change });
         self.done.resize(self.texts.len() * self.rules.chains.len(), 0);
         self.steps.push([0; transform::COUNT]);
         i
@@ -473,6 +475,9 @@ impl Tx {
 
     /// The text after a whole transform chain.
     fn transformed(&mut self, text: u32, chain: usize) -> u32 {
+        if self.texts[text as usize].may_change & self.rules.chains[chain].all == 0 {
+            return text;
+        }
         let slot = text as usize * self.rules.chains.len() + chain;
         if self.done[slot] != 0 {
             return self.done[slot] - 1;
@@ -485,6 +490,9 @@ impl Tx {
 
     /// The text after one transformation.
     fn step(&mut self, text: u32, t: T) -> u32 {
+        if self.texts[text as usize].may_change & transform::bit(t) == 0 {
+            return text;
+        }
         let known = self.steps[text as usize][t as usize];
         if known != 0 {
             return known - 1;
