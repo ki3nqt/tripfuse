@@ -25,6 +25,7 @@ nginx 1.30.9, OWASP CRS 4.32.0, tripfuse 0.2.0, ModSecurity 3.0.16 with PCRE2, Y
 
 - **They are rough.** Client and server shared two cores, and the same case varied by up to 40% between runs. The order of the engines did not change.
 - **The baseline does nothing but send a file from memory.** With a real application behind nginx, the share of the engine is much smaller. The latency column shows what a request costs.
+- **ModSecurity 3.0.19 is out.** These numbers are for 3.0.16 and have not been repeated.
 - **Build ModSecurity with YAJL and libxml2.** Without them it does not look into JSON and XML bodies, appears more than ten times faster on JSON, and fails about 250 CRS tests. Our own first run made that mistake.
 
 ## CRS tests in the same runner

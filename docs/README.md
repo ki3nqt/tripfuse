@@ -7,7 +7,7 @@
 | [`reviews/`](reviews/) | Findings about code or design, and what became of each | Update the state of a finding |
 | [`plans/`](plans/) | Work for the next version: packages, who has them, when they are done. Now: [0.3](plans/0.3.md) | Yes, as work goes on |
 | [`roadmap.md`](roadmap.md) | What comes after the current plan | Yes |
-| [`prior-art.md`](prior-art.md) | Related projects and what we take from them | Yes |
+| [`prior-art.md`](prior-art.md) | Related projects, their strengths and weaknesses, and our gaps | Yes |
 | [`benchmarks.md`](benchmarks.md) | Measured results, with the command and versions | Replace with newer runs |
 
 ## Conventions
@@ -29,3 +29,4 @@
 | [6. Prove agents by signature, judge the rest by behaviour](adr/0006-agents.md) | Accepted |
 | [7. Post-quantum: enforce and observe TLS, no own cryptography](adr/0007-post-quantum.md) | Accepted |
 | [8. Fail closed](adr/0008-fail-closed.md) | Accepted |
+| [9. Aim at enterprise sites with high traffic](adr/0009-enterprise-high-throughput.md) | Accepted |
