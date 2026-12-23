@@ -1,5 +1,9 @@
 # Upgrading
 
+## After the performance work of 2026-12-23
+
+- In detection mode `$tripfuse_action` is now `detected` as well when a decoy, a hold, a list or the key exchange policy would have refused the request. Before, only rules counted.
+
 ## After 0.2.0
 
 Run `nginx -t` with the new module and your rules before you reload, and spend some time in `tripfuse detect;` if clients of your own send multipart bodies.

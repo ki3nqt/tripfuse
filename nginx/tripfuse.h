@@ -11,6 +11,7 @@
 
 typedef struct tf_rules tf_rules;
 typedef struct tf_tx tf_tx;
+typedef struct tf_list tf_list;
 
 typedef struct {
     const unsigned char *data;
@@ -23,6 +24,12 @@ typedef struct {
     uint32_t rule;
     tf_str   url;
 } tf_verdict;
+
+typedef struct {
+    tf_str  time, client, method, host, path, action, reason, agent;
+    int     status;
+    int     post_quantum;   /* 1 yes, 0 no, -1 unknown */
+} tf_event;
 
 tf_rules *tf_rules_new(void);
 void      tf_rules_free(tf_rules *r);
@@ -53,5 +60,11 @@ int    tf_tx_phase(tf_tx *t, int phase);
 int    tf_tx_blocking(tf_tx *t);
 void   tf_tx_verdict(const tf_tx *t, int would, tf_verdict *out);
 size_t tf_tx_log(const tf_tx *t, size_t i, unsigned char *buf, size_t len);
+size_t tf_tx_event(const tf_tx *t, const tf_event *e, unsigned char *buf, size_t len);
+
+tf_list *tf_list_new(void);
+void     tf_list_free(tf_list *l);
+int      tf_list_add(tf_list *l, const char *value, int is_file, char *err, size_t len);
+int      tf_list_has(const tf_list *l, const unsigned char *addr);
 
 #endif

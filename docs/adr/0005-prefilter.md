@@ -14,6 +14,10 @@ When rules are loaded, `prefilter.rs` derives from each regex a set of strings o
 
 If no useful set can be derived, the rule always runs.
 
+## Added later on the same day
+
+Some rules have no such strings, for example those that look for command names with quotes in between, and they ran for every value. For these, `prefilter.rs` derives up to eight sets of bytes. Every match has at least one byte of each set. One look at the value answers this for all rules together. The same is used for `@validateByteRange`, `@validateUtf8Encoding`, `@validateUrlEncoding` and `@detectXSS`.
+
 ## Alternatives
 
 - A regex set per group of rules: large automata, and transformations split the rules into many groups.

@@ -6,6 +6,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 use crate::agent::{Agent, Registry, Request};
+use crate::lists::List;
 use crate::seclang::{Mode, Parser, RuleSet, SEVERITIES};
 use crate::tx::{Action, Tx, Verdict};
 use std::ffi::{c_char, c_int, CStr};
@@ -375,6 +376,123 @@ pub unsafe extern "C" fn tf_tx_log(t: *const CTx, i: usize, buf: *mut u8, len: u
     n
 }
 
+/// What the module knows about a request, for tf_tx_event.
+#[repr(C)]
+pub struct Event {
+    time: Str,
+    client: Str,
+    method: Str,
+    host: Str,
+    path: Str,
+    action: Str,
+    reason: Str,
+    agent: Str,
+    status: c_int,
+    post_quantum: c_int, // 1 yes, 0 no, -1 unknown
+}
+
+fn json(out: &mut String, name: &str, value: &[u8], max: usize) {
+    use std::fmt::Write;
+    if value.is_empty() {
+        return;
+    }
+    let _ = write!(out, "\"{name}\":\"");
+    for c in String::from_utf8_lossy(&value[..value.len().min(max)]).chars() {
+        match c {
+            '"' | '\\' => out.extend(['\\', c]),
+            // Also line separators and whatever else could upset a reader.
+            c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => { let _ = write!(out, "\\u{:04x}", c as u32); }
+            c => out.push(c),
+        }
+    }
+    out.push_str(if value.len() > max { "...\"," } else { "\"," });
+}
+
+fn event(e: &Event, tx: Option<&Tx>, hits: usize) -> String {
+    use std::fmt::Write;
+    let mut o = String::from("{");
+    // SAFETY: the module passes strings that live as long as the request.
+    unsafe {
+        for (name, value, max) in [("time", e.time, 40), ("client", e.client, 64), ("method", e.method, 32), ("host", e.host, 200), ("path", e.path, 300)] {
+            json(&mut o, name, value.get(), max);
+        }
+        let _ = write!(o, "\"status\":{},", e.status);
+        json(&mut o, "action", e.action.get(), 32);
+        json(&mut o, "reason", e.reason.get(), 32);
+        json(&mut o, "agent", e.agent.get(), 200);
+    }
+    if e.post_quantum >= 0 {
+        let _ = write!(o, "\"post_quantum\":{},", e.post_quantum != 0);
+    }
+    if let Some(tx) = tx {
+        let score = tx.get_tx("blocking_inbound_anomaly_score").and_then(|s| std::str::from_utf8(s).ok()?.parse::<i64>().ok());
+        if let Some(score) = score {
+            let _ = write!(o, "\"score\":{score},");
+        }
+        o.push_str("\"rules\":[");
+        for h in tx.hits.iter().take(hits) {
+            let _ = write!(o, "{{\"id\":{},", h.rule);
+            json(&mut o, "in", &h.var, 100);
+            o.pop();
+            o.push_str("},");
+        }
+        if o.ends_with(',') {
+            o.pop();
+        }
+        let _ = write!(o, "],\"rules_total\":{},", tx.hits.len());
+    }
+    o.pop();
+    o.push('}');
+    o
+}
+
+/// One JSON object about the request, on one line. It names the places where
+/// rules matched, never the values, and the path without the query. `t` may be
+/// null. Returns the length, 0 if it does not fit.
+#[no_mangle]
+pub unsafe extern "C" fn tf_tx_event(t: *const CTx, e: *const Event, buf: *mut u8, len: usize) -> usize {
+    let Some(e) = e.as_ref() else { return 0 };
+    let tx = t.as_ref().filter(|t| !t.broken).map(|t| &t.tx);
+    let made = catch_unwind(AssertUnwindSafe(|| [16, 0].iter().map(|n| event(e, tx, *n)).find(|o| o.len() <= len)));
+    let Ok(Some(o)) = made else { return 0 };
+    if buf.is_null() {
+        return 0;
+    }
+    std::ptr::copy_nonoverlapping(o.as_ptr(), buf, o.len());
+    o.len()
+}
+
+#[no_mangle]
+pub extern "C" fn tf_list_new() -> *mut List {
+    Box::into_raw(Box::default())
+}
+#[no_mangle]
+pub unsafe extern "C" fn tf_list_free(l: *mut List) {
+    if !l.is_null() {
+        drop(Box::from_raw(l));
+    }
+}
+/// Adds one network, or all networks in a file.
+#[no_mangle]
+pub unsafe extern "C" fn tf_list_add(l: *mut List, value: *const c_char, is_file: c_int, err: *mut c_char, len: usize) -> c_int {
+    loading(err, len, || {
+        let (l, value) = (l.as_mut().ok_or("no list")?, text(value).ok_or("not UTF-8")?);
+        if is_file == 0 {
+            return l.add(value);
+        }
+        let text = std::fs::read_to_string(value).map_err(|e| format!("{value}: {e}"))?;
+        l.add(&text).map_err(|e| format!("{value}: {e}"))
+    })
+}
+/// `addr` is 16 bytes, IPv4 as ::ffff:a.b.c.d.
+#[no_mangle]
+pub unsafe extern "C" fn tf_list_has(l: *const List, addr: *const [u8; 16]) -> c_int {
+    match (l.as_ref(), addr.as_ref()) {
+        (Some(l), Some(a)) => l.has((*a).into()) as c_int,
+        _ => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,6 +527,10 @@ mod tests {
             tf_tx_verdict(t, 0, null_mut());
             tf_tx_verdict(null(), 0, null_mut());
             assert_eq!(tf_tx_phase(null_mut(), 1), ERROR);
+            assert_eq!(tf_tx_event(t, null(), null_mut(), 9), 0);
+            assert_eq!(tf_list_add(null_mut(), c"::1".as_ptr(), 0, e, n), ERROR);
+            assert_eq!(tf_list_has(null(), null()), 0);
+            tf_list_free(null_mut());
             tf_tx_free(t);
             tf_rules_free(r);
         }

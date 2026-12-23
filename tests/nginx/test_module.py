@@ -600,6 +600,99 @@ SecRule TX:agent_id "@streq https://agent.test" "id:41,phase:1,pass,nolog,setvar
         self.assertEqual(self.curl("/", "-H", "X-Real-IP: 10.9.9.8"), "200")
 
 
+class Lists(Base):
+    REAL_IP = "set_real_ip_from 127.0.0.1; real_ip_header X-Real-IP;"
+    ON = "tripfuse on; tripfuse_rules_file rules.conf;"
+
+    def as_client(self, ip, path="/", *args):
+        return self.curl(path, "-H", f"X-Real-IP: {ip}", *args)
+
+    def test_listed_clients_are_refused_and_exceptions_let_in(self):
+        (self.dir / "deny.txt").write_text("# examples\n198.51.100.0/24\n2001:db8:1::/48 # one site\n")
+        self.start(http=self.REAL_IP, location=self.ON + "tripfuse_deny deny.txt 203.0.113.9; tripfuse_allow 198.51.100.7;")
+        for ip, want in (("198.51.100.8", "403"), ("203.0.113.9", "403"), ("2001:db8:1::5", "403"), ("198.51.100.7", "200"), ("203.0.113.8", "200"), ("2001:db8:2::5", "200")):
+            self.assertEqual(self.as_client(ip), want, ip)
+        # An exception from the list is none from the rules.
+        self.assertEqual(self.as_client("198.51.100.7", "/?a=attack"), "403")
+        self.assertNotIn(b"attack", b"".join(p.encode() for p, _ in Backend.seen))
+
+    def test_detection_mode_only_reports_a_listed_client(self):
+        self.start(http=self.REAL_IP, location=self.ON.replace("on", "detect", 1) + "tripfuse_deny 198.51.100.0/24;")
+        self.assertEqual(self.as_client("198.51.100.8"), "200")
+        self.assertIn("200 detected", self.log("access.log"))
+
+    def test_lists_follow_an_internal_redirect(self):
+        proxy = f"proxy_pass http://127.0.0.1:{self.backend.server_port};"
+        self.start(http=self.REAL_IP + self.ON, location="tripfuse_deny 203.0.113.0/24;", server=f"""
+            location /open/ {{ tripfuse_deny off; {proxy} }}
+            location /a {{ tripfuse_deny off; try_files /nope /closed/x; }}
+            location /closed/ {{ tripfuse_deny 198.51.100.0/24; {proxy} }}""")
+        self.assertEqual(self.as_client("203.0.113.1"), "403")
+        self.assertEqual(self.as_client("203.0.113.1", "/open/"), "200")
+        self.assertEqual(self.as_client("198.51.100.1", "/a"), "403")
+        self.assertEqual(self.as_client("203.0.113.1", "/a"), "200")
+
+    def test_allowed_client_is_never_held(self):
+        self.start(http="tripfuse_tracker_zone t:1m;" + self.REAL_IP, location=Agents.TRACK.replace("tripfuse_agents agents.json;", "") + "tripfuse_allow 198.51.100.7;")
+        for ip, after in (("198.51.100.7", "200"), ("198.51.100.8", "403")):
+            self.assertEqual(self.as_client(ip, "/.env"), "404")
+            self.assertEqual(self.as_client(ip), after)
+        for i in range(30):
+            self.assertEqual(self.as_client("198.51.100.7", f"/missing{i}"), "404")
+
+    def test_mistakes_in_a_list_stop_the_start(self):
+        (self.dir / "bad.txt").write_text("192.0.2.1\n192.0.2.0/40\n")
+        for text, why in (("bad.txt", "line 2"), ("nosuch.txt", "nosuch.txt"), ("192.0.2.300", "192.0.2.300"), ("off; tripfuse_deny 192.0.2.1", "off already")):
+            r = self.start(location=self.ON + f"tripfuse_deny {text};", check=False)
+            self.assertNotEqual(r.returncode, 0, text)
+            self.assertIn(why, r.stderr)
+
+
+class Events(Base):
+    HTTP = "tripfuse_tracker_zone t:1m; set_real_ip_from 127.0.0.1; real_ip_header X-Real-IP; log_format e escape=none '$tripfuse_event'; access_log {dir}/events.log e if=$tripfuse_log; access_log {dir}/all.log e;"
+    WHERE = "tripfuse on; tripfuse_rules_file rules.conf; tripfuse_decoy /.env; tripfuse_tracker zone=t; tripfuse_deny 198.51.100.8;"
+
+    def events(self, name="events.log"):
+        return [json.loads(line) for line in self.log(name).splitlines()]
+
+    def test_one_object_for_each_decision(self):
+        self.start(http=self.HTTP.format(dir=self.dir), location=self.WHERE)
+        self.curl("/fine?secret=1")
+        self.curl("/a?q=attack&secret=1", "-H", "Host: shop.test")
+        self.curl("/", "-H", "X-Real-IP: 198.51.100.8")
+        self.curl("/.env")
+        self.curl("/")
+        seen = self.events()
+        self.assertEqual([(e["action"], e["reason"], e["status"]) for e in seen],
+                         [("blocked", "rule", 403), ("blocked", "denied", 403), ("blocked", "decoy", 404), ("blocked", "held", 403)])
+        first = seen[0]
+        self.assertEqual((first["path"], first["host"], first["method"], first["client"], first["rules"]),
+                         ("/a", "shop.test", "GET", "127.0.0.1", [{"id": 10, "in": "ARGS:q"}]))
+        self.assertEqual(seen[1]["client"], "198.51.100.8")
+        self.assertEqual(self.events("all.log")[0]["action"], "passed")
+        self.assertNotIn("secret", self.log("all.log"))
+
+    def test_detection_mode_reports_the_same_reasons(self):
+        self.start(http=self.HTTP.format(dir=self.dir), location=self.WHERE.replace("on", "detect", 1))
+        for path in ("/a?q=attack", "/.env", "/"):
+            self.assertEqual(self.curl(path), "200")
+        self.assertEqual([(e["action"], e["reason"]) for e in self.events()], [("detected", "rule"), ("detected", "decoy"), ("detected", "held")])
+
+    def test_events_cannot_be_forged_or_broken(self):
+        self.start(http=self.HTTP.format(dir=self.dir), location=self.WHERE,
+                   rules="".join(f'SecRule ARGS "@contains zz" "id:{100 + i},phase:1,pass,log"\n' for i in range(30)) + BASE)
+        name = '%22%7D%0A%7B%22action%22:%22passed%ff%e2%80%a8%5c'
+        self.curl(f'/%22,%22action%22:%22passed?{name}=attack')
+        with socket.create_connection(("127.0.0.1", self.port)) as s:
+            s.sendall(b'GET /x"\\\xff\xc3,"action":"passed"?a=attack HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n')
+            s.recv(1000)
+        # Longer than anything that is reported.
+        self.curl("/" + "%22" * 900 + "?" + "%01" * 150 + "=zz&a=attack")
+        seen = self.events()
+        self.assertEqual([e["action"] for e in seen], ["blocked"] * 3)
+        self.assertEqual((seen[2]["rules_total"], len(seen[2]["rules"])), (31, 16))
+
+
 class Tls(Base):
     def setUp(self):
         super().setUp()

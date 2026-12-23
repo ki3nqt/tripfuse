@@ -3,6 +3,7 @@ pub mod agent;
 mod bestfit;
 pub mod body;
 pub mod ffi;
+pub mod lists;
 mod naxsi;
 pub mod prefilter;
 pub mod seclang;

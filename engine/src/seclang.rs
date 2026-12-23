@@ -625,7 +625,7 @@ pub(crate) fn xss_bytes() -> Vec<ByteSet> {
     vec![ByteSet::new(|b| b == b'<' || b == b'=')]
 }
 
-fn parse_net(s: &str) -> Result<(IpAddr, u8), Error> {
+pub(crate) fn parse_net(s: &str) -> Result<(IpAddr, u8), Error> {
     let bad = || format!("bad network {s}");
     let (ip, bits) = s.split_once('/').map_or((s, None), |(a, b)| (a, Some(b)));
     let ip: IpAddr = ip.parse().map_err(|_| bad())?;

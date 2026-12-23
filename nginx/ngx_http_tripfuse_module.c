@@ -21,6 +21,9 @@
 
 #define PATH_WORDS   4      /* 256-bit map of distinct paths */
 
+/* Why a request was refused, or would have been. */
+enum { NO_REASON, REASON_RULE, REASON_HELD, REASON_DECOY, REASON_DENIED, REASON_PQC, REASON_SIZE, REASON_ERROR };
+
 typedef struct {
     ngx_uint_t  is_file;
     ngx_str_t   value;
@@ -43,6 +46,8 @@ typedef struct {
     ngx_flag_t      fail_open;
     ngx_uint_t      pqc;
     ngx_array_t    *decoys;      /* ngx_str_t */
+    tf_list        *allow;
+    tf_list        *deny;
     tracker_conf_t *tracker;
 } loc_conf_t;
 
@@ -77,6 +82,7 @@ typedef struct {
     ngx_str_t     redirect;      /* Location of a refusal, until it is sent */
     tf_rules     *rules;         /* what this transaction was started with */
     ngx_uint_t    mode;
+    ngx_uint_t    reason;
     unsigned      request_done:1;
     unsigned      waiting_body:1;
     unsigned      body_read:1;
@@ -85,6 +91,7 @@ typedef struct {
     unsigned      holding:1;
     unsigned      verified:1;
     unsigned      decoy:1;
+    unsigned      trusted:1;     /* on the allow list: never held */
     unsigned      client_held:1;
     unsigned      pqc_log:1;
     unsigned      pqc:2;         /* 0 unknown, 1 classical, 2 post-quantum */
@@ -98,6 +105,7 @@ static char *set_source(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
 static char *set_tracker(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
 static char *set_decoy(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
 static char *set_agents(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
+static char *set_list(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
 static char *set_zone(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
 
 static ngx_http_output_header_filter_pt  next_header_filter;
@@ -133,6 +141,10 @@ static ngx_command_t  commands[] = {
       NGX_HTTP_LOC_CONF_OFFSET, offsetof(loc_conf_t, pqc), pqc_modes },
     { ngx_string("tripfuse_decoy"), ANYWHERE|NGX_CONF_1MORE, set_decoy,
       NGX_HTTP_LOC_CONF_OFFSET, 0, NULL },
+    { ngx_string("tripfuse_allow"), ANYWHERE|NGX_CONF_1MORE, set_list,
+      NGX_HTTP_LOC_CONF_OFFSET, offsetof(loc_conf_t, allow), NULL },
+    { ngx_string("tripfuse_deny"), ANYWHERE|NGX_CONF_1MORE, set_list,
+      NGX_HTTP_LOC_CONF_OFFSET, offsetof(loc_conf_t, deny), NULL },
     { ngx_string("tripfuse_tracker_zone"), NGX_HTTP_MAIN_CONF|NGX_CONF_TAKE1, set_zone,
       0, 0, NULL },
     { ngx_string("tripfuse_tracker"), ANYWHERE|NGX_CONF_1MORE, set_tracker,
@@ -188,16 +200,13 @@ client_insert(ngx_rbtree_node_t *temp, ngx_rbtree_node_t *node, ngx_rbtree_node_
 }
 
 
-/* IPv4 address, or the /64 of an IPv6 address: one client owns all of it.
- * Locations in detection mode keep their own books, in byte 8, which is zero
- * in both kinds of address. So a trial can never hold a client for real. */
+/* All 16 bytes, IPv4 as ::ffff:a.b.c.d. */
 static ngx_uint_t
-client_addr(ngx_http_request_t *r, loc_conf_t *conf, u_char *addr)
+full_addr(ngx_http_request_t *r, u_char *addr)
 {
     struct sockaddr  *sa = r->connection->sockaddr;
 
     ngx_memzero(addr, 16);
-    addr[8] = (conf->mode == MODE_DETECT);
     if (sa->sa_family == AF_INET) {
         addr[10] = addr[11] = 0xff;
         ngx_memcpy(addr + 12, &((struct sockaddr_in *) sa)->sin_addr, 4);
@@ -205,16 +214,30 @@ client_addr(ngx_http_request_t *r, loc_conf_t *conf, u_char *addr)
     }
 #if (NGX_HAVE_INET6)
     if (sa->sa_family == AF_INET6) {
-        struct in6_addr  *a = &((struct sockaddr_in6 *) sa)->sin6_addr;
-        if (IN6_IS_ADDR_V4MAPPED(a)) {
-            ngx_memcpy(addr + 10, (u_char *) a + 10, 6);
-        } else {
-            ngx_memcpy(addr, a, 8);
-        }
+        ngx_memcpy(addr, &((struct sockaddr_in6 *) sa)->sin6_addr, 16);
         return 1;
     }
 #endif
     return 0;
+}
+
+
+/* IPv4 address, or the /64 of an IPv6 address: one client owns all of it.
+ * Locations in detection mode keep their own books, in byte 8, which is zero
+ * in both kinds of address. So a trial can never hold a client for real. */
+static ngx_uint_t
+client_addr(ngx_http_request_t *r, loc_conf_t *conf, u_char *addr)
+{
+    static const u_char  mapped[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+
+    if (!full_addr(r, addr)) {
+        return 0;
+    }
+    if (ngx_memcmp(addr, mapped, 12) != 0) {
+        ngx_memzero(addr + 8, 8);
+    }
+    addr[8] = (conf->mode == MODE_DETECT);
+    return 1;
 }
 
 
@@ -317,7 +340,7 @@ tracker_check(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
     ngx_uint_t        paths = 0, errors = 0, hits = 0;
     ngx_slab_pool_t  *pool;
 
-    if (conf->tracker == NULL || conf->tracker->zone == NULL || !client_addr(r, conf, addr)) {
+    if (conf->tracker == NULL || conf->tracker->zone == NULL || ctx->trusted || !client_addr(r, conf, addr)) {
         return;
     }
     pool = (ngx_slab_pool_t *) conf->tracker->zone->shm.addr;
@@ -390,7 +413,7 @@ tracker_update(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx, ngx_uint_t h
     ngx_slab_pool_t  *pool;
 
     /* A request refused because of a hold is not new evidence. */
-    if (t == NULL || t->zone == NULL || ctx->client_held || !client_addr(r, conf, addr)) {
+    if (t == NULL || t->zone == NULL || ctx->client_held || ctx->trusted || !client_addr(r, conf, addr)) {
         return;
     }
     pool = (ngx_slab_pool_t *) t->zone->shm.addr;
@@ -505,6 +528,7 @@ engine_failed(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
     }
     if (ctx) {
         ctx->blocked = 1;
+        ctx->reason = REASON_ERROR;
     }
     return NGX_HTTP_INTERNAL_SERVER_ERROR;
 }
@@ -518,6 +542,7 @@ enforce(ngx_http_request_t *r, ctx_t *ctx)
 
     tf_tx_verdict(ctx->tx, 0, &v);
     ctx->blocked = 1;
+    ctx->reason = REASON_RULE;
     ctx->rule = v.rule;
 
     if (v.action == 2) {
@@ -677,6 +702,23 @@ read_tls_group(ngx_http_request_t *r, ctx_t *ctx)
 }
 
 
+static ctx_t *
+new_ctx(ngx_http_request_t *r)
+{
+    ctx_t               *ctx = ngx_pcalloc(r->pool, sizeof(ctx_t));
+    ngx_pool_cleanup_t  *cln = ngx_pool_cleanup_add(r->pool, 0);
+
+    if (ctx == NULL || cln == NULL) {
+        return NULL;
+    }
+    cln->handler = ctx_cleanup;
+    cln->data = ctx;
+    ctx->last = &ctx->held;
+    ngx_http_set_ctx(r, ctx, ngx_http_tripfuse_module);
+    return ctx;
+}
+
+
 static ngx_int_t
 start(ngx_http_request_t *r, loc_conf_t *conf, ctx_t **out)
 {
@@ -688,20 +730,14 @@ start(ngx_http_request_t *r, loc_conf_t *conf, ctx_t **out)
     ngx_uint_t           i;
     ngx_list_part_t     *part;
     ngx_table_elt_t     *h;
-    ngx_pool_cleanup_t  *cln;
 
-    ctx = ngx_pcalloc(r->pool, sizeof(ctx_t));
-    cln = ngx_pool_cleanup_add(r->pool, 0);
-    if (ctx == NULL || cln == NULL) {
+    ctx = new_ctx(r);
+    if (ctx == NULL) {
         return NGX_ERROR;
     }
-    cln->handler = ctx_cleanup;
-    cln->data = ctx;
-    ctx->last = &ctx->held;
     ctx->rules = conf->rules;
     ctx->mode = conf->mode;
     *out = ctx;
-    ngx_http_set_ctx(r, ctx, ngx_http_tripfuse_module);
 
     ctx->tx = tf_tx_new(conf->rules, conf->mode == MODE_DETECT ? MODE_DETECT : conf->mode);
     if (ctx->tx == NULL) {
@@ -799,7 +835,10 @@ check_client(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
     }
     set_number(ctx->tx, "decoy", ctx->decoy);
 
-    if (ctx->decoy && !ctx->client_held) {
+    if (ctx->client_held || ctx->decoy) {
+        ctx->reason = ctx->client_held ? REASON_HELD : REASON_DECOY;
+    }
+    if (ctx->decoy && !ctx->client_held && !ctx->trusted) {
         tracker_hold(r, conf);
     }
     if (conf->mode == MODE_ON && (ctx->client_held || ctx->decoy)) {
@@ -843,8 +882,25 @@ static ngx_int_t
 body_too_large(ngx_http_request_t *r, ctx_t *ctx)
 {
     ctx->blocked = 1;
+    ctx->reason = REASON_SIZE;
     ngx_log_error(NGX_LOG_WARN, r->connection->log, 0, "tripfuse: request body is over SecRequestBodyLimit");
     return NGX_HTTP_REQUEST_ENTITY_TOO_LARGE;
+}
+
+
+/* An address on both lists is let in, so that a blocked network can have
+ * exceptions. */
+static ngx_uint_t
+on_lists(ngx_http_request_t *r, loc_conf_t *conf, ngx_uint_t *trusted)
+{
+    u_char  addr[16];
+
+    *trusted = 0;
+    if ((conf->allow == NULL && conf->deny == NULL) || !full_addr(r, addr)) {
+        return 0;
+    }
+    *trusted = (conf->allow && tf_list_has(conf->allow, addr));
+    return !*trusted && conf->deny && tf_list_has(conf->deny, addr);
 }
 
 
@@ -853,7 +909,7 @@ inspect(ngx_http_request_t *r)
 {
     int                        overflow, partial;
     u_char                    *copy = NULL;
-    ngx_uint_t                 fresh = 0, pqc_log = 0, verified = 0;
+    ngx_uint_t                 fresh = 0, pqc_log = 0, verified = 0, denied, trusted, reason = NO_REASON;
     loc_conf_t                *counted = NULL;
     ngx_str_t                  agent = ngx_null_string;
     ctx_t                     *ctx;
@@ -887,6 +943,25 @@ inspect(ngx_http_request_t *r)
         return NGX_DECLINED;
     }
 
+    if (ctx == NULL || ctx->conf != conf) {
+        denied = on_lists(r, conf, &trusted);
+        if (denied) {
+            reason = REASON_DENIED;
+            if (conf->mode == MODE_ON) {
+                /* Before the engine: a flood from a listed network costs little. */
+                if (ctx == NULL && (ctx = new_ctx(r)) == NULL) {
+                    return NGX_HTTP_INTERNAL_SERVER_ERROR;
+                }
+                ctx->blocked = 1;
+                ctx->reason = reason;
+                ngx_log_error(NGX_LOG_INFO, r->connection->log, 0, "tripfuse: refused, client is on the deny list");
+                return NGX_HTTP_FORBIDDEN;
+            }
+        }
+    } else {
+        trusted = ctx->trusted;
+    }
+
     if (ctx && ctx->tx && (ctx->rules != conf->rules || ctx->mode != conf->mode)) {
         /* An internal redirect led to a location with a policy of its own. */
         earlier = matched_rule(ctx);
@@ -894,6 +969,9 @@ inspect(ngx_http_request_t *r)
             earlier = ctx->earlier;
         }
         counted = ctx->counted;
+        if (reason == NO_REASON) {
+            reason = ctx->reason;
+        }
         pqc_log = ctx->pqc_log;
         verified = ctx->verified;
         agent = ctx->agent;
@@ -915,6 +993,10 @@ inspect(ngx_http_request_t *r)
         }
         fresh = 1;
     }
+    ctx->trusted = trusted;
+    if (reason) {
+        ctx->reason = reason;
+    }
 
     /* These depend on the location, and a redirect can lead to a stricter one. */
     if (ctx->conf != conf || ctx->uri.len != r->uri.len || ctx->uri.data != r->uri.data) {
@@ -922,6 +1004,9 @@ inspect(ngx_http_request_t *r)
         if (rc != NGX_DECLINED) {
             return rc;
         }
+    }
+    if (conf->pqc == PQC_REQUIRE && ctx->pqc != 2) {
+        ctx->reason = REASON_PQC;
     }
     if (conf->mode == MODE_ON && conf->pqc == PQC_REQUIRE && ctx->pqc != 2) {
         ctx->blocked = 1;
@@ -1261,7 +1346,68 @@ log_handler(ngx_http_request_t *r)
 
 /* ------------------------------------------------------------- variables */
 
-enum { VAR_ACTION, VAR_RULE, VAR_SCORE, VAR_AGENT, VAR_PQC };
+enum { VAR_ACTION, VAR_RULE, VAR_SCORE, VAR_AGENT, VAR_PQC, VAR_LOG, VAR_EVENT };
+
+static ngx_str_t
+action(ctx_t *ctx)
+{
+    static ngx_str_t  blocked = ngx_string("blocked"), detected = ngx_string("detected"), passed = ngx_string("passed");
+
+    return ctx->blocked ? blocked : (ctx->reason || matched_rule(ctx) || ctx->earlier) ? detected : passed;
+}
+
+
+static ngx_str_t
+agent(ctx_t *ctx)
+{
+    static ngx_str_t  invalid = ngx_string("invalid"), none = ngx_null_string;
+
+    return ctx->verified ? ctx->agent : ctx->agent.len ? invalid : none;
+}
+
+
+static ngx_int_t
+event(ngx_http_request_t *r, ctx_t *ctx, ngx_str_t *out)
+{
+    size_t             n;
+    u_char             buf[16384];
+    ngx_str_t          uri = r->unparsed_uri;
+    tf_event           e;
+    ngx_uint_t         i, reason = ctx->reason;
+    static ngx_str_t   reasons[] = {
+        ngx_null_string, ngx_string("rule"), ngx_string("held"), ngx_string("decoy"), ngx_string("denied"),
+        ngx_string("key_exchange"), ngx_string("size"), ngx_string("error")
+    };
+
+    if (reason == NO_REASON && (matched_rule(ctx) || ctx->earlier)) {
+        reason = REASON_RULE;
+    }
+    /* What follows the path can hold personal data. */
+    for (i = 0; i < uri.len && uri.data[i] != '?' && uri.data[i] != '#'; i++) { /* void */ }
+    uri.len = i;
+
+    e.time.data = ngx_cached_http_log_iso8601.data;
+    e.time.len = ngx_cached_http_log_iso8601.len;
+    e.client = str(r->connection->addr_text);
+    e.method = str(r->method_name);
+    e.host = str(r->headers_in.host ? r->headers_in.host->value : r->headers_in.server);
+    e.path = str(uri);
+    e.action = str(action(ctx));
+    e.reason = str(reasons[reason]);
+    e.agent = str(agent(ctx));
+    e.status = (int) (r->err_status ? r->err_status : r->headers_out.status);
+    e.post_quantum = (int) ctx->pqc - 1;
+
+    n = tf_tx_event(ctx->tx, &e, buf, sizeof(buf));
+    out->data = ngx_pnalloc(r->pool, n);
+    if (out->data == NULL) {
+        return NGX_ERROR;
+    }
+    ngx_memcpy(out->data, buf, n);
+    out->len = n;
+    return NGX_OK;
+}
+
 
 static ngx_int_t
 variable(ngx_http_request_t *r, ngx_http_variable_value_t *v, uintptr_t data)
@@ -1272,19 +1418,21 @@ variable(ngx_http_request_t *r, ngx_http_variable_value_t *v, uintptr_t data)
     ngx_str_t   s = ngx_null_string;
     tf_verdict  w;
 
-    if (ctx == NULL || ctx->tx == NULL) {
+    if (ctx == NULL || (ctx->tx == NULL && !ctx->blocked)) {
         v->not_found = 1;
         return NGX_OK;
     }
     switch (data) {
     case VAR_ACTION:
-        tf_tx_verdict(ctx->tx, 1, &w);
-        if (ctx->blocked) {
-            ngx_str_set(&s, "blocked");
-        } else if (w.action || ctx->earlier) {
-            ngx_str_set(&s, "detected");
-        } else {
-            ngx_str_set(&s, "passed");
+        s = action(ctx);
+        break;
+    case VAR_LOG:
+        s.data = (u_char *) (action(ctx).data[0] == 'p' ? "0" : "1");
+        s.len = 1;
+        break;
+    case VAR_EVENT:
+        if (event(r, ctx, &s) != NGX_OK) {
+            return NGX_ERROR;
         }
         break;
     case VAR_RULE:
@@ -1311,11 +1459,7 @@ variable(ngx_http_request_t *r, ngx_http_variable_value_t *v, uintptr_t data)
         s.len = (n > 0) ? n : 0;
         break;
     case VAR_AGENT:
-        if (ctx->verified) {
-            s = ctx->agent;
-        } else if (ctx->agent.len) {
-            ngx_str_set(&s, "invalid");
-        }
+        s = agent(ctx);
         break;
     case VAR_PQC:
         if (ctx->pqc) {
@@ -1348,6 +1492,8 @@ add_variables(ngx_conf_t *cf)
         { ngx_string("tripfuse_score"), VAR_SCORE },
         { ngx_string("tripfuse_agent"), VAR_AGENT },
         { ngx_string("tripfuse_pqc"), VAR_PQC },
+        { ngx_string("tripfuse_log"), VAR_LOG },
+        { ngx_string("tripfuse_event"), VAR_EVENT },
     };
 
     for (i = 0; i < sizeof(vars) / sizeof(vars[0]); i++) {
@@ -1377,6 +1523,8 @@ create_conf(ngx_conf_t *cf)
     c->fail_open = NGX_CONF_UNSET;
     c->decoys = NGX_CONF_UNSET_PTR;
     c->tracker = NGX_CONF_UNSET_PTR;
+    c->allow = NGX_CONF_UNSET_PTR;
+    c->deny = NGX_CONF_UNSET_PTR;
     return c;
 }
 
@@ -1449,6 +1597,8 @@ merge_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_conf_merge_value(conf->fail_open, prev->fail_open, 0);
     ngx_conf_merge_ptr_value(conf->decoys, prev->decoys, NULL);
     ngx_conf_merge_ptr_value(conf->tracker, prev->tracker, NULL);
+    ngx_conf_merge_ptr_value(conf->allow, prev->allow, NULL);
+    ngx_conf_merge_ptr_value(conf->deny, prev->deny, NULL);
     ngx_conf_merge_str_value(conf->agents, prev->agents, "");
 
     if (conf->sources == NULL && !own_agents) {
@@ -1520,6 +1670,60 @@ set_agents(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     }
     c->agents = value[1];
     return ngx_conf_full_name(cf->cycle, &c->agents, 1) == NGX_OK ? NGX_CONF_OK : NGX_CONF_ERROR;
+}
+
+
+static void
+list_cleanup(void *data)
+{
+    tf_list_free(data);
+}
+
+
+/* Networks, files of networks, or `off` for none. */
+static char *
+set_list(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    char                 err[1024];
+    tf_list            **list = (tf_list **) ((char *) conf + cmd->offset);
+    ngx_str_t           *value = cf->args->elts, path;
+    ngx_uint_t           i;
+    ngx_pool_cleanup_t  *cln;
+
+    if (cf->args->nelts == 2 && ngx_strcmp(value[1].data, "off") == 0) {
+        if (*list != NGX_CONF_UNSET_PTR) {
+            return "is duplicate";
+        }
+        *list = NULL;
+        return NGX_CONF_OK;
+    }
+    if (*list == NULL) {
+        return "is off already";
+    }
+    if (*list == NGX_CONF_UNSET_PTR) {
+        cln = ngx_pool_cleanup_add(cf->pool, 0);
+        if (cln == NULL) {
+            return NGX_CONF_ERROR;
+        }
+        *list = tf_list_new();
+        cln->handler = list_cleanup;
+        cln->data = *list;
+    }
+    for (i = 1; i < cf->args->nelts; i++) {
+        if (tf_list_add(*list, (char *) value[i].data, 0, err, sizeof(err)) == TF_OK) {
+            continue;
+        }
+        /* Not a network, so it has to be a file. */
+        path = value[i];
+        if (ngx_conf_full_name(cf->cycle, &path, 1) != NGX_OK) {
+            return NGX_CONF_ERROR;
+        }
+        if (tf_list_add(*list, (char *) path.data, 1, err, sizeof(err)) != TF_OK) {
+            ngx_conf_log_error(NGX_LOG_EMERG, cf, 0, "tripfuse: %s", err);
+            return NGX_CONF_ERROR;
+        }
+    }
+    return NGX_CONF_OK;
 }
 
 

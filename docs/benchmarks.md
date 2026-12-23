@@ -19,6 +19,22 @@ Requests per second with 16 connections, and median latency with one connection.
 
 The load generator is a closed loop: a connection sends its next request when it has the answer. So a stalled server also slows the load down, and the 99th percentile that `bench.py` prints looks better than what independent clients would see. The table above is from before the script printed it.
 
+## After the performance work
+
+The table above is from tripfuse 0.2.0. The following is from another machine, a laptop with an Intel Core i5-1135G7, so **compare only within this table**. Same requests, nginx 1.30.9, one worker, 16 connections, median of three runs. ModSecurity was not run again.
+
+| Requests per second | no engine | NAXSI | tripfuse, NAXSI rules | tripfuse, CRS, before | tripfuse, CRS, now |
+|---|---|---|---|---|---|
+| GET | 62,362 | 35,721 | 32,718 | 4,111 | 4,457 |
+| GET, 6 parameters | 62,964 | 26,660 | 27,372 | 3,115 | 3,635 |
+| POST JSON, 2.4 kB | 56,887 | 3,114 | 6,464 | 554 | 855 |
+| POST form, 9.3 kB | 51,645 | 1,214 | 12,630 | 950 | 1,365 |
+| GET, SQL injection | 63,242 | 29,175 | 27,037 | 3,404 | 3,775 |
+
+For the two columns with NAXSI rules the limits were set so high that nothing was refused, so both engines did all their work. With ordinary limits NAXSI stops earlier than tripfuse: it refused the JSON body 14,547 times a second, tripfuse 7,082 times.
+
+A deny list with 100,000 networks and an event for every request lowered GET with CRS from 4,394 to 4,282 requests per second. Clients on the list were refused 91,668 times a second.
+
 ## Versions
 
 nginx 1.30.9, OWASP CRS 4.32.0, tripfuse 0.2.0, ModSecurity 3.0.16 with PCRE2, YAJL and libxml2, ModSecurity-nginx from its main branch, everything built with default options. A virtual machine with two CPU cores; the load generator ran on the same machine.

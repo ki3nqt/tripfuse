@@ -1032,7 +1032,7 @@ SecRule TX:s "@eq 10" "id:2,phase:2,pass,log""#;
         let all: Vec<&str> = words.split_ascii_whitespace().collect();
         for a in &all {
             for b in &all {
-                for w in [a.to_string(), format!("{a}{b}"), format!("{a}_{b}"), format!("1{a}{b}2"), format!("1{a}"), format!("0x1{a}"), format!("1e{a}{b}"), format!("0x{a}_{b}"),
+                for w in [a.to_string(), format!("{a}{b}"), format!("{a}_{b}"), format!("1{a}{b}2"), format!("1{a}"), format!("0x1{a}"), format!("1e{a}{b}"), format!("0x{a}_{b}"), format!("0b2{a}"), format!("0b02{a}{b}"), format!("0b02e{a}"),
                     format!("{a}{b}").to_uppercase()] {
                     assert!(super::one_word(w.as_bytes()));
                     assert!(!libinjectionrs::detect_sqli(w.as_bytes()).is_injection(), "{w}");

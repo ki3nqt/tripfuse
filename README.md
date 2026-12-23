@@ -86,13 +86,32 @@ server {
 | `tripfuse_fail_open on \| off` | Pass requests if the engine fails. Default `off` |
 | `tripfuse_agents FILE` | Accepted agents and their Ed25519 keys, [example](examples/agents.json) |
 | `tripfuse_decoy PATH ...` | Paths nobody should open. The answer is 404 and the client is held |
+| `tripfuse_deny NETWORK \| FILE ... \| off` | Refuse these clients before any rule runs. A file has one network per line, `#` starts a comment |
+| `tripfuse_allow NETWORK \| FILE ... \| off` | Never hold these clients, and let them in although they are on the deny list. The rules still apply to them |
 | `tripfuse_tracker_zone NAME:SIZE` | Shared memory for client behaviour, in `http` |
 | `tripfuse_tracker zone=NAME [window=60s] [paths=60] [errors=30] [hits=5] [hold=10m] \| off` | Hold a client when two of the three limits are reached |
 | `tripfuse_pqc off \| log \| require` | Policy for post-quantum key exchange |
 
-Variables for logs: `$tripfuse_action`, `$tripfuse_rule`, `$tripfuse_score`, `$tripfuse_agent`, `$tripfuse_pqc`. Variables for rules: `TX:agent`, `TX:agent_id`, `TX:tls_group`, `TX:pqc`, `TX:decoy`, `TX:client_paths`, `TX:client_errors`, `TX:client_hits`.
+Variables for logs: `$tripfuse_action`, `$tripfuse_rule`, `$tripfuse_score`, `$tripfuse_agent`, `$tripfuse_pqc`, `$tripfuse_event`, `$tripfuse_log`. Variables for rules: `TX:agent`, `TX:agent_id`, `TX:tls_group`, `TX:pqc`, `TX:decoy`, `TX:client_paths`, `TX:client_errors`, `TX:client_hits`.
 
-NAXSI rules go into a rules file together with their checks:
+### Events for other systems
+
+`$tripfuse_event` is one JSON object about the request. `$tripfuse_log` is `1` if the request was refused or would have been:
+
+```nginx
+log_format tripfuse_json escape=none '$tripfuse_event';
+access_log logs/tripfuse.json tripfuse_json buffer=64k flush=1s if=$tripfuse_log;
+```
+
+```json
+{"time":"2026-01-01T12:00:00+00:00","client":"192.0.2.1","method":"GET","host":"shop.example","path":"/a","status":403,"action":"blocked","reason":"rule","score":5,"rules":[{"id":942100,"in":"ARGS:q"}],"rules_total":2}
+```
+
+`action` is `blocked`, `detected` or `passed`. `reason` is `rule`, `denied` (deny list), `decoy`, `held`, `key_exchange`, `size` or `error`. `agent` and `post_quantum` appear when known. The event names the places where rules matched, never the values, and leaves out the query, because both can hold personal data. At most 16 rules are listed; `rules_total` has the full number. Use `escape=none`: the object is escaped already.
+
+### NAXSI rules
+
+They go into a rules file together with their checks:
 
 ```
 SecRuleEngine On
@@ -106,7 +125,8 @@ CheckRule "$XSS >= 8" BLOCK;
 ## Known limits
 
 - **Rules only find what they describe.** Inspecting requests reduces risk; it does not repair an application.
-- **CPU.** Inspection happens in the nginx worker. An ordinary request takes milliseconds, but 100 kB of hostile text can take 0.3 s, during which that worker does nothing else. A few of those per second are enough to slow everyone down. Set `SecRequestBodyNoFilesLimit` as low as your forms and APIs allow, for example `32768`, and use `limit_req`.
+- **CPU.** Inspection happens in the nginx worker. An ordinary request takes about a millisecond, but 100 kB of hostile text can take 0.2 s, during which that worker does nothing else. A few of those per second are enough to slow everyone down. Set `SecRequestBodyNoFilesLimit` as low as your forms and APIs allow, for example `32768`, and use `limit_req`.
+- **Lists and proxies.** Lists and holds use the address nginx sees. Behind a load balancer, set up `ngx_http_realip_module`, or they apply to the balancer. Files are read when nginx starts or reloads.
 - **Shared addresses.** Behaviour is counted per IPv4 address or IPv6 /64. People behind one address are held together.
 - **Many addresses.** An attacker who spreads requests thinly stays below the behaviour limits. Rules and decoys still work.
 - **Detection mode keeps its own books.** Behaviour seen in `detect` locations never holds a client in `on` locations. A client that uses both takes two entries in the tracker zone.
