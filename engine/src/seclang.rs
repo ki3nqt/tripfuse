@@ -250,6 +250,12 @@ pub struct Settings {
     pub resp_mime: Vec<String>,
     pub max_args: usize,
     pub json_depth: usize,
+    /// Largest body, not counting the content of uploaded files.
+    pub no_files_limit: Option<usize>,
+    /// Between arguments, normally `&`.
+    pub separator: u8,
+    /// There are NAXSI rules.
+    pub naxsi: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -257,6 +263,7 @@ impl Default for Settings {
             mode: Mode::Off, body_access: false, body_limit: 13_107_200, body_partial: false,
             resp_access: false, resp_limit: 524_288, resp_reject: false,
             resp_mime: vec!["text/plain".into(), "text/html".into()], max_args: 1000, json_depth: 64,
+            no_files_limit: None, separator: b'&', naxsi: false,
         }
     }
 }
@@ -324,28 +331,40 @@ fn words(line: &str) -> Result<Vec<String>, Error> {
 
 /// Split `a:b,c:'d,e',f` at top-level commas; unquote values.
 fn split_actions(s: &str) -> Result<Vec<(String, Option<String>)>, Error> {
+    let (mut out, mut quoted, mut i) = (Vec::new(), false, 0);
+    // Each byte with a mark for blanks that do not count, those outside quotes.
+    let mut cur: Vec<(u8, bool)> = Vec::new();
     let b = s.as_bytes();
-    let (mut out, mut cur, mut quoted, mut i) = (Vec::new(), Vec::new(), false, 0);
-    let flush = |cur: &mut Vec<u8>, out: &mut Vec<(String, Option<String>)>| -> Result<(), Error> {
-        let text = String::from_utf8(std::mem::take(cur)).map_err(|_| "not UTF-8")?;
-        let text = text.trim();
-        if !text.is_empty() {
-            out.push(match text.split_once(':') {
-                Some((k, v)) => (k.trim().to_ascii_lowercase(), Some(v.trim().to_string())),
-                None => (text.to_ascii_lowercase(), None),
-            });
+    let flush = |cur: &mut Vec<(u8, bool)>, out: &mut Vec<(String, Option<String>)>| -> Result<(), Error> {
+        let cur = std::mem::take(cur);
+        let text = |mut c: &[(u8, bool)]| {
+            while let [(_, true), rest @ ..] = c { c = rest }
+            while let [rest @ .., (_, true)] = c { c = rest }
+            String::from_utf8(c.iter().map(|c| c.0).collect()).map_err(|_| "not UTF-8")
+        };
+        let (name, value) = match cur.iter().position(|c| c.0 == b':') {
+            Some(i) => (text(&cur[..i])?, Some(text(&cur[i + 1..])?)),
+            None => (text(&cur)?, None),
+        };
+        if !name.is_empty() || value.is_some() {
+            out.push((name.to_ascii_lowercase(), value));
         }
         Ok(())
     };
     while i < b.len() {
         match b[i] {
             b'\\' if quoted && b.get(i + 1) == Some(&b'\'') => {
-                cur.push(b'\'');
+                cur.push((b'\'', false));
+                i += 1;
+            }
+            // An escaped backslash, and then the quote really ends.
+            b'\\' if quoted && b[i + 1..].starts_with(b"\\'") => {
+                cur.push((b'\\', false));
                 i += 1;
             }
             b'\'' => quoted = !quoted,
             b',' if !quoted => flush(&mut cur, &mut out)?,
-            c => cur.push(c),
+            c => cur.push((c, !quoted && c.is_ascii_whitespace())),
         }
         i += 1;
     }
@@ -429,6 +448,9 @@ fn parse_target(s: &str) -> Result<Target, Error> {
         Some(k) if k.len() > 2 && k.starts_with('/') && k.ends_with('/') => {
             Sel::Re(regex(&format!("(?i){}", &k[1..k.len() - 1]))?)
         }
+        // Most likely a regex that is not closed. As a plain name it would
+        // match nothing and hide the targets after it.
+        Some(k) if k.starts_with('/') => return Err(format!("selector {k} is not a complete /regex/")),
         Some(k) => Sel::Key(k.as_bytes().to_vec()),
     };
     Ok(Target { var, sel, count, exclude })
@@ -436,10 +458,12 @@ fn parse_target(s: &str) -> Result<Target, Error> {
 
 fn parse_targets(s: &str) -> Result<Vec<Target>, Error> {
     // A regex selector may itself contain | or ,
-    let (mut out, mut cur, mut in_re, mut prev) = (Vec::new(), String::new(), false, ' ');
+    let (mut out, mut cur, mut in_re, mut prev, mut escaped) = (Vec::new(), String::new(), false, ' ', false);
     for c in s.chars() {
+        let literal = std::mem::replace(&mut escaped, false);
+        escaped = c == '\\' && in_re && !literal;
         match c {
-            '/' if in_re && prev != '\\' => {
+            '/' if in_re && !literal => {
                 in_re = false;
                 cur.push(c);
             }
@@ -576,6 +600,13 @@ fn on_off(s: &str) -> Result<bool, Error> {
         "on" => Ok(true),
         "off" => Ok(false),
         _ => Err(format!("expected On or Off, got {s}")),
+    }
+}
+fn limit_rejects(s: &str) -> Result<bool, Error> {
+    match s.to_ascii_lowercase().as_str() {
+        "reject" => Ok(true),
+        "processpartial" => Ok(false),
+        _ => Err(format!("expected Reject or ProcessPartial, got {s}")),
     }
 }
 fn mode(s: &str) -> Result<Mode, Error> {
@@ -737,10 +768,16 @@ impl Parser {
             "secruleengine" => self.cfg.mode = mode(arg(1)?)?,
             "secrequestbodyaccess" => self.cfg.body_access = on_off(arg(1)?)?,
             "secrequestbodylimit" => self.cfg.body_limit = size(arg(1)?)?,
-            "secrequestbodylimitaction" => self.cfg.body_partial = arg(1)?.eq_ignore_ascii_case("ProcessPartial"),
+            "secrequestbodylimitaction" => self.cfg.body_partial = !limit_rejects(arg(1)?)?,
+            "secrequestbodynofileslimit" => self.cfg.no_files_limit = Some(size(arg(1)?)?),
             "secresponsebodyaccess" => self.cfg.resp_access = on_off(arg(1)?)?,
             "secresponsebodylimit" => self.cfg.resp_limit = size(arg(1)?)?,
-            "secresponsebodylimitaction" => self.cfg.resp_reject = arg(1)?.eq_ignore_ascii_case("Reject"),
+            "secresponsebodylimitaction" => self.cfg.resp_reject = limit_rejects(arg(1)?)?,
+            "secargumentseparator" => match arg(1)?.as_bytes() {
+                [b] => self.cfg.separator = *b,
+                _ => return Err("SecArgumentSeparator must be one character".into()),
+            },
+            "seccookieformat" if arg(1)? != "0" => return Err("only SecCookieFormat 0 is supported".into()),
             "secresponsebodymimetype" => self.cfg.resp_mime = w[1..].iter().map(|m| m.to_ascii_lowercase()).collect(),
             "secargumentslimit" => self.cfg.max_args = size(arg(1)?)?,
             "secrequestbodyjsondepthlimit" => self.cfg.json_depth = size(arg(1)?)?.min(512),
@@ -769,8 +806,8 @@ impl Parser {
             "seccomponentsignature" | "secauditengine" | "secauditlog" | "secauditlogparts" | "secauditlogtype"
             | "secauditlogformat" | "secauditlogrelevantstatus" | "secauditlogstoragedir" | "secauditlogdirmode"
             | "secauditlogfilemode" | "secdebuglog" | "secdebugloglevel" | "sectmpdir" | "secdatadir"
-            | "secargumentseparator" | "seccookieformat" | "secunicodemapfile" | "secstatusengine"
-            | "secrequestbodynofileslimit" | "secrequestbodyinmemorylimit" | "secpcrematchlimit"
+            | "seccookieformat" | "secunicodemapfile" | "secstatusengine"
+            | "secrequestbodyinmemorylimit" | "secpcrematchlimit"
             | "secpcrematchlimitrecursion" | "seccollectiontimeout" | "secuploaddir" | "secuploadkeepfiles"
             | "secuploadfilemode" | "secserversignature" | "sectmpsaveuploadedfiles" => {}
             _ => return Err(format!("unsupported directive {}", w[0])),
@@ -814,7 +851,7 @@ impl Parser {
         let mut chain = false;
         for (k, v) in acts {
             let val = || v.clone().ok_or_else(|| format!("action {k} needs a value"));
-            if !first && matches!(k.as_str(), "id" | "phase" | "deny" | "block" | "drop" | "allow" | "redirect" | "skip" | "skipafter") {
+            if !first && matches!(k.as_str(), "id" | "phase" | "deny" | "block" | "drop" | "pass" | "allow" | "redirect" | "skip" | "skipafter") {
                 return Err(format!("{k} is only allowed on the first rule of a chain"));
             }
             match k.as_str() {
@@ -884,6 +921,7 @@ impl Parser {
     }
 
     pub fn finish(mut self) -> Result<RuleSet, Error> {
+        self.cfg.naxsi = self.naxsi.has_rules();
         std::mem::take(&mut self.naxsi).finish(&mut self.items[1])?;
         let mut chains: Vec<Chain> = vec![];
         let mut chain_index: HashMap<Chain, usize> = HashMap::new();
@@ -893,13 +931,13 @@ impl Parser {
         let mut next_bit = 0;
         let mut count = 0;
         for (phase, items) in self.items.iter_mut().enumerate() {
-            let markers: HashMap<String, usize> = items.iter().enumerate()
-                .filter_map(|(i, it)| if let Item::Marker(m) = it { Some((m.clone(), i)) } else { None }).collect();
+            let markers: Vec<(usize, String)> = items.iter().enumerate()
+                .filter_map(|(i, it)| if let Item::Marker(m) = it { Some((i, m.clone())) } else { None }).collect();
             for (i, item) in items.iter_mut().enumerate() {
                 let Item::Rule(rule) = item else { continue };
                 count += 1;
                 if let Some(m) = &rule.skip_after {
-                    rule.jump = markers.get(m).copied().filter(|j| *j > i)
+                    rule.jump = markers.iter().find(|(j, name)| *j > i && name == m).map(|(j, _)| *j)
                         .ok_or_else(|| format!("rule {}: skipAfter:{m} has no marker after it", rule.id))?;
                 }
                 for link in &mut rule.links {
@@ -975,4 +1013,119 @@ fn expand(path: &Path) -> Result<Vec<PathBuf>, Error> {
         .collect();
     out.sort();
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tx::Tx;
+    use std::rc::Rc;
+
+    fn load(rules: &str) -> Result<RuleSet, Error> {
+        let mut p = Parser::default();
+        p.text(&format!("SecRuleEngine On\nSecRequestBodyAccess On\n{rules}"), ".".as_ref(), "t")?;
+        p.finish()
+    }
+    /// Which rule stops the request; 0 for none.
+    fn stopped_by(rules: &str, uri: &str, content_type: &str, body: &str) -> u32 {
+        let mut t = Tx::new(Rc::new(load(rules).unwrap()), None);
+        t.connection(b"192.0.2.1", 1024, 8443, b"x");
+        t.request_line(b"POST", uri.as_bytes(), b"HTTP/1.1", b"");
+        t.request_header(b"Host", b"Shop.Example.:8443");
+        if !content_type.is_empty() {
+            t.request_header(b"Content-Type", content_type.as_bytes());
+        }
+        if !t.run(1) {
+            t.request_body(body.as_bytes(), false);
+            t.run(2);
+        }
+        t.verdict.map_or(0, |v| v.rule)
+    }
+
+    #[test]
+    fn what_cannot_work_as_written_is_a_load_error() {
+        for bad in [
+            "SecRequestBodyLimitAction Rejcet",
+            "SecResponseBodyLimitAction Partial",
+            "SecArgumentSeparator ab",
+            "SecCookieFormat 1",
+            "SecNoSuchThing On",
+            r#"SecRule ARGS:/a|ARGS:b "@rx x" "id:1,phase:2,deny""#,
+            r#"SecRule ARGS:/a\/|ARGS:b "@rx x" "id:1,phase:2,deny""#,
+            r#"SecRule ARGS:// "@rx x" "id:1,phase:2,deny""#,
+            r#"SecRule ARGS "@nosuch x" "id:1,phase:2,deny""#,
+            r#"SecRule ARGS "@rx (?=x)" "id:1,phase:2,deny""#,
+            r#"SecRule ARGS "@rx x" "id:1,phase:2,nosuch""#,
+            r#"SecRule ARGS "@rx x" "phase:2,deny""#,
+            "SecRule ARGS \"@rx x\" \"id:1,phase:2,deny\"\nSecRule ARGS \"@rx y\" \"id:1,phase:2,deny\"",
+            "SecRule ARGS:a \"@streq 1\" \"id:1,phase:2,deny,chain\"\nSecRule ARGS:b \"@streq 2\" \"pass\"",
+            "SecRule ARGS:a \"@streq 1\" \"id:1,phase:2,deny,chain\"",
+            r#"SecRule ARGS "@rx x" "id:1,phase:2,pass,skipAfter:NOWHERE""#,
+        ] {
+            assert!(load(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn selectors_may_hold_separators_and_escaped_slashes() {
+        let rule = r#"SecRule ARGS:/^(?:a|b,c)$/|ARGS:/x\/y\\/|ARGS:d "@streq 1" "id:1,phase:2,deny""#;
+        for (uri, want) in [("/?a=1", 1), ("/?b,c=1", 1), ("/?x/y%5C=1", 1), ("/?d=1", 1), ("/?e=1", 0)] {
+            assert_eq!(stopped_by(rule, uri, "", ""), want, "{uri}");
+        }
+    }
+
+    #[test]
+    fn variables_about_the_connection_and_host_are_filled() {
+        for rule in [
+            r#"SecRule PATH_INFO "@streq /a b" "id:1,phase:1,deny""#,
+            r#"SecRule SERVER_NAME "@streq shop.example" "id:1,phase:1,deny""#,
+            r#"SecRule SERVER_PORT "@eq 8443" "id:1,phase:1,deny""#,
+            r#"SecRule REMOTE_PORT "@eq 1024" "id:1,phase:1,deny""#,
+        ] {
+            assert_eq!(stopped_by(rule, "/a%20b?c", "", ""), 1, "{rule}");
+        }
+    }
+
+    #[test]
+    fn skip_after_stops_at_the_nearest_marker() {
+        let rules = "SecAction \"id:1,phase:2,pass,nolog,skipAfter:END\"\nSecAction \"id:2,phase:2,deny\"\nSecMarker END\n\
+                     SecAction \"id:3,phase:2,deny\"\nSecMarker END";
+        assert_eq!(stopped_by(rules, "/", "", ""), 3);
+    }
+
+    #[test]
+    fn body_without_files_has_its_own_limit() {
+        let rules = "SecRequestBodyNoFilesLimit 200\nSecRule REQBODY_ERROR \"!@eq 0\" \"id:1,phase:2,deny\"";
+        let long = "x".repeat(300);
+        let part = |d: &str| format!("--b\r\nContent-Disposition: form-data; name=\"a\"{d}\r\n\r\n{long}\r\n--b--\r\n");
+        let multi = "multipart/form-data; boundary=b";
+        assert_eq!(stopped_by(rules, "/", "application/x-www-form-urlencoded", "a=1"), 0);
+        assert_eq!(stopped_by(rules, "/", "application/x-www-form-urlencoded", &long), 1);
+        assert_eq!(stopped_by(rules, "/", "text/plain", &long), 1);
+        assert_eq!(stopped_by(rules, "/", multi, &part("; filename=\"f\"")), 0);
+        assert_eq!(stopped_by(rules, "/", multi, &part("")), 1);
+        assert_eq!(stopped_by(rules, "/", multi, &part("; filename=\"\"")), 1);
+    }
+
+    #[test]
+    fn argument_separator_applies_to_query_and_body() {
+        let rules = "SecArgumentSeparator ;\nSecRule ARGS:b \"@streq x&y\" \"id:1,phase:2,deny\"";
+        assert_eq!(stopped_by(rules, "/?a=1;b=x&y", "", ""), 1);
+        assert_eq!(stopped_by(rules, "/", "application/x-www-form-urlencoded", "a=1;b=x&y"), 1);
+    }
+
+    #[test]
+    fn quotes_in_actions_keep_blanks_and_end_after_an_escaped_backslash() {
+        let a = split_actions(r"id:1, msg:' a, b ' ,setvar:'tx.s= ',logdata:'c\\',t:none,tag:'it\'s'").unwrap();
+        let v: Vec<_> = a.iter().map(|(k, v)| format!("{k}={}", v.as_deref().unwrap_or("-"))).collect();
+        assert_eq!(v, ["id=1", "msg= a, b ", "setvar=tx.s= ", r"logdata=c\", "t=none", "tag=it's"]);
+        assert!(split_actions("msg:'open").is_err());
+    }
+
+    #[test]
+    fn prefilter_does_not_change_the_result() {
+        let rules = "SecRule ARGS \"@pm evil bad\" \"id:1,phase:2,pass,nolog,setvar:tx.a=1\"\nSecRule TX:a \"@eq 1\" \"id:2,phase:2,deny\"";
+        assert_eq!(stopped_by(rules, "/?q=some+EVIL+text", "", ""), 2);
+        assert_eq!(stopped_by(rules, "/?q=fine", "", ""), 0);
+    }
 }

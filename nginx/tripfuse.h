@@ -37,7 +37,7 @@ size_t    tf_rules_response_limit(const tf_rules *r, int *reject);
 
 tf_tx *tf_tx_new(const tf_rules *r, int mode);
 void   tf_tx_free(tf_tx *t);
-int    tf_tx_connection(tf_tx *t, tf_str remote, tf_str unique_id);
+int    tf_tx_connection(tf_tx *t, tf_str remote, uint16_t remote_port, uint16_t server_port, tf_str unique_id);
 int    tf_tx_request_line(tf_tx *t, tf_str method, tf_str uri, tf_str protocol, tf_str line);
 int    tf_tx_request_header(tf_tx *t, tf_str name, tf_str value);
 int    tf_tx_set(tf_tx *t, const char *name, tf_str value);

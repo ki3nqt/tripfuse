@@ -115,6 +115,19 @@ fn atoi(s: &[u8]) -> i64 {
     if neg { -n } else { n }
 }
 
+/// The host without its port, lower case, without a dot at the end.
+fn server_name(host: &[u8]) -> Vec<u8> {
+    let end = match host.first() {
+        Some(b'[') => host.iter().position(|b| *b == b']').map(|n| n + 1),
+        _ => host.iter().position(|b| *b == b':'),
+    };
+    let mut name = host[..end.unwrap_or(host.len())].to_ascii_lowercase();
+    while name.last() == Some(&b'.') {
+        name.pop();
+    }
+    name
+}
+
 fn in_net(ip: IpAddr, (net, bits): &(IpAddr, u8)) -> bool {
     let shift = |max: u32| max - *bits as u32;
     match (ip, net) {
@@ -177,7 +190,9 @@ impl Tx {
 
     // -------------------------------------------------------------- input
 
-    pub fn connection(&mut self, remote: &[u8], unique_id: &[u8]) {
+    pub fn connection(&mut self, remote: &[u8], remote_port: u16, server_port: u16, unique_id: &[u8]) {
+        self.set(Var::RemotePort, remote_port.to_string().as_bytes());
+        self.set(Var::ServerPort, server_port.to_string().as_bytes());
         self.remote = std::str::from_utf8(remote).ok().and_then(|s| s.parse().ok());
         self.set(Var::RemoteAddr, remote);
         self.set(Var::UniqueId, unique_id);
@@ -209,10 +224,11 @@ impl Tx {
         // Decoded once, as the server does; rules decode further where it matters.
         let path = &transform::path_decode(path)[..];
         self.set(Var::Filename, path);
+        self.set(Var::PathInfo, path);
         self.set(Var::Basename, path.rsplit(|b| *b == b'/' || *b == b'\\').next().unwrap_or(b""));
         self.set(Var::Query, query);
         let max = self.rules.cfg.max_args;
-        for (n, (k, v)) in body::urlencoded(query).enumerate() {
+        for (n, (k, v)) in body::urlencoded(query, self.rules.clone().cfg.separator).enumerate() {
             if n >= max {
                 self.body_error("too many query arguments");
                 break;
@@ -239,6 +255,8 @@ impl Tx {
                 self.put(Var::Cookies, name, value);
                 self.put(Var::CookiesNames, name, name);
             }
+        } else if name.eq_ignore_ascii_case(b"host") {
+            self.set(Var::ServerName, &server_name(value));
         } else if name.eq_ignore_ascii_case(b"content-type") {
             self.content_types += 1;
             self.content_type = transform::trim(value, true, true).to_vec();
@@ -268,21 +286,37 @@ impl Tx {
         }
     }
 
-    /// `overflow`: the body was longer than the limit and `data` is only its start.
-    pub fn request_body(&mut self, data: &[u8], overflow: bool) {
-        let proc = self.processor.or_else(|| {
+    /// Chosen by a rule, or else by Content-Type.
+    fn body_processor(&self) -> Option<Processor> {
+        self.processor.or_else(|| {
             let ct = self.content_type.to_ascii_lowercase();
             if ct.starts_with(b"application/x-www-form-urlencoded") {
                 Some(Processor::Urlencoded)
             } else if ct.starts_with(b"multipart/form-data") {
                 Some(Processor::Multipart)
+            } else if self.rules.cfg.naxsi && ct.starts_with(b"application/json") {
+                Some(Processor::Json) // NAXSI needs no rule for this
             } else {
                 None
             }
-        });
+        })
+    }
+
+    /// `overflow`: the body was longer than the limit and `data` is only its start.
+    pub fn request_body(&mut self, data: &[u8], overflow: bool) {
+        let proc = self.body_processor();
         self.set(Var::BodyLength, data.len().to_string().as_bytes());
         self.set(Var::InboundOverflow, if overflow { b"1" } else { b"0" });
         if data.is_empty() {
+            return;
+        }
+        // Uploaded files may be large; anything else over this limit is not
+        // worth the time it takes to parse.
+        let no_files = self.rules.cfg.no_files_limit.unwrap_or(usize::MAX);
+        const NO_FILES: &str = "body without files is over SecRequestBodyNoFilesLimit";
+        if proc != Some(Processor::Multipart) && data.len() > no_files {
+            self.set(Var::InboundOverflow, b"1");
+            self.body_error(NO_FILES);
             return;
         }
         // Which one the application goes by is anyone's guess.
@@ -295,7 +329,7 @@ impl Tx {
         let (depth, max) = (self.rules.cfg.json_depth, self.rules.cfg.max_args);
         let name: &[u8] = match proc {
             Some(Processor::Urlencoded) => {
-                for (n, (k, v)) in body::urlencoded(data).enumerate() {
+                for (n, (k, v)) in body::urlencoded(data, self.rules.clone().cfg.separator).enumerate() {
                     if n >= max {
                         self.body_error("too many arguments");
                         break;
@@ -307,6 +341,11 @@ impl Tx {
             Some(Processor::Multipart) => {
                 match body::multipart(data, &self.content_type, max) {
                     Ok(m) => {
+                        let files: usize = m.files.iter().filter(|f| !f.1.is_empty()).map(|f| f.2).sum();
+                        if data.len() - files > no_files {
+                            self.set(Var::InboundOverflow, b"1");
+                            self.body_error(NO_FILES);
+                        }
                         for (k, v) in &m.fields {
                             self.arg(true, k, v);
                         }
@@ -789,13 +828,12 @@ impl Tx {
         self.groups.clear();
         self.unions.clear();
         if phase == 1 {
-            let ct = self.content_type.to_ascii_lowercase();
-            let p: &[u8] = if ct.starts_with(b"application/x-www-form-urlencoded") {
-                b"URLENCODED"
-            } else if ct.starts_with(b"multipart/form-data") {
-                b"MULTIPART"
-            } else {
-                b""
+            let p: &[u8] = match self.body_processor() {
+                Some(Processor::Urlencoded) => b"URLENCODED",
+                Some(Processor::Multipart) => b"MULTIPART",
+                Some(Processor::Json) => b"JSON",
+                Some(Processor::Xml) => b"XML",
+                None => b"",
             };
             self.set(Var::ReqbodyProcessor, p);
         }

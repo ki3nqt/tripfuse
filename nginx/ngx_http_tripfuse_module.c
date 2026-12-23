@@ -690,7 +690,11 @@ start(ngx_http_request_t *r, loc_conf_t *conf, ctx_t **out)
 
     s.data = id;
     s.len = ngx_sprintf(id, "%xL-%xA", (uint64_t) ngx_current_msec, r->connection->number) - id;
-    tf_tx_connection(ctx->tx, str(r->connection->addr_text), s);
+    if (ngx_connection_local_sockaddr(r->connection, NULL, 0) != NGX_OK) {
+        return NGX_ERROR;
+    }
+    tf_tx_connection(ctx->tx, str(r->connection->addr_text), (uint16_t) ngx_inet_get_port(r->connection->sockaddr),
+                     (uint16_t) ngx_inet_get_port(r->connection->local_sockaddr), s);
     tf_tx_request_line(ctx->tx, str(r->method_name), str(r->unparsed_uri), str(r->http_protocol),
                        str(r->request_line));
 

@@ -6,8 +6,8 @@ use crate::transform::{find, trim, url_decode};
 
 pub type Pair = (Vec<u8>, Vec<u8>);
 
-pub fn urlencoded(s: &[u8]) -> impl Iterator<Item = Pair> + '_ {
-    s.split(|b| *b == b'&').filter(|p| !p.is_empty()).map(|p| {
+pub fn urlencoded(s: &[u8], separator: u8) -> impl Iterator<Item = Pair> + '_ {
+    s.split(move |b| *b == separator).filter(|p| !p.is_empty()).map(|p| {
         let i = p.iter().position(|b| *b == b'=').unwrap_or(p.len());
         (url_decode(&p[..i], false), url_decode(p.get(i + 1..).unwrap_or(b""), false))
     })

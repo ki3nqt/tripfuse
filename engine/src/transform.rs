@@ -243,10 +243,15 @@ fn css_decode(s: &[u8]) -> Vec<u8> {
             let code = s[i..i + n].iter().fold(0u32, |a, b| a * 16 + hex(*b).unwrap_or(0) as u32);
             out.push(narrow(code));
             i += n;
-            if s.get(i).is_some_and(|b| is_space(*b)) {
+            // One blank ends the escape; CRLF counts as one.
+            if s[i..].starts_with(b"\r\n") {
+                i += 2;
+            } else if s.get(i).is_some_and(|b| is_space(*b)) {
                 i += 1;
             }
-        } else if s.get(i) == Some(&b'\n') {
+        } else if s[i..].starts_with(b"\r\n") {
+            i += 2;
+        } else if matches!(s.get(i), Some(b'\n' | b'\r' | 0x0c)) {
             i += 1;
         } else if i < s.len() {
             out.push(s[i]);
@@ -436,7 +441,9 @@ fn normalize_path(s: &[u8], win: bool) -> Vec<u8> {
     out
 }
 
-fn base64_decode(s: &[u8], forgiving: bool) -> Vec<u8> {
+/// Bytes outside the alphabet are skipped wherever they are, as in ModSecurity 3
+/// and most applications. `url`: the URL-safe alphabet counts as well.
+fn base64_decode(s: &[u8], url: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len() * 3 / 4);
     let (mut acc, mut bits) = (0u32, 0);
     for &b in s {
@@ -446,9 +453,9 @@ fn base64_decode(s: &[u8], forgiving: bool) -> Vec<u8> {
             b'0'..=b'9' => b - b'0' + 52,
             b'+' => 62,
             b'/' => 63,
-            _ if forgiving => continue,
-            b'\r' | b'\n' => continue,
-            _ => break,
+            b'-' if url => 62,
+            b'_' if url => 63,
+            _ => continue,
         };
         acc = (acc << 6 | v as u32) & 0xff_ffff;
         bits += 6;
@@ -464,8 +471,17 @@ fn sql_hex_decode(s: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len());
     let mut i = 0;
     while i < s.len() {
-        if s[i] == b'0' && matches!(s.get(i + 1), Some(b'x' | b'X')) && hex2(s, i + 2).is_some() {
+        let digits = match &s[i..] {
+            [b'0', b'x' | b'X', rest @ ..] => rest.iter().take_while(|b| b.is_ascii_hexdigit()).count(),
+            _ => 0,
+        };
+        if digits > 0 {
             i += 2;
+            // MySQL reads 0x9 as 0x09, so an odd first digit is its own byte.
+            if digits % 2 == 1 {
+                out.push(hex(s[i]).unwrap_or(0));
+                i += 1;
+            }
             while let Some(b) = hex2(s, i) {
                 out.push(b);
                 i += 2;
@@ -625,6 +641,11 @@ mod tests {
             (T::NormalizePathWin, b"a\\..\\..\\b", b"../b"),
             (T::EscapeSeqDecode, b"\\x41\\101\\\\", b"AA\\"),
             (T::Base64Decode, b"PHNjcmlwdD4=", b"<script>"),
+            (T::Base64Decode, b" PHNj cmlw=dD4=", b"<script>"),
+            (T::Base64Decode, b"Pz8-", b"??"),
+            (T::Base64DecodeExt, b"Pz8-", b"??>"),
+            (T::SqlHexDecode, b"0x173656c656374 0x9 0xg", b"\x01select \x09 0xg"),
+            (T::CssDecode, b"ja\\\r\nva\\\rsc\\\x0cript\\3a\r\nx", b"javascript:x"),
             (T::Length, b"four", b"4"),
             (T::RemoveWhitespace, b" a\tb\xc2\xa0c", b"abc"),
         ] {

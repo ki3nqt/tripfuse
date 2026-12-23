@@ -111,6 +111,10 @@ fn number(n: u32) -> Macro {
 }
 
 impl Naxsi {
+    pub fn has_rules(&self) -> bool {
+        !self.ids.is_empty()
+    }
+
     /// `words` is the whole directive, without the final `;`.
     pub fn directive(&mut self, words: &[String]) -> Result<Option<Rule>, Error> {
         if words[0].eq_ignore_ascii_case("checkrule") {
@@ -216,6 +220,12 @@ impl Naxsi {
             ids.push(digits.parse().map_err(|_| format!("bad wl:{list}"))?);
             inverted |= neg;
         }
+        // Mixed lists have no agreed meaning, and guessing could switch off
+        // every rule.
+        let negative = list.split(',').filter(|i| i.trim().starts_with('-')).count();
+        if (negative != 0 && negative != ids.len()) || (ids.contains(&0) && (ids.len() > 1 || inverted)) {
+            return Err(format!("wl:{list} mixes ids that cannot be combined"));
+        }
         if ids == [0] {
             ids.clear();
             inverted = true;
@@ -258,5 +268,68 @@ impl Naxsi {
         before.extend(self.checks.into_iter().map(|r| Item::Rule(Box::new(r))));
         *phase2 = before;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::seclang::{Error, Parser, RuleSet};
+    use crate::tx::Tx;
+    use std::rc::Rc;
+
+    fn load(rules: &str) -> Result<RuleSet, Error> {
+        let mut p = Parser::default();
+        p.text(&format!("SecRuleEngine On\nSecRequestBodyAccess On\n{rules}"), ".".as_ref(), "t")?;
+        p.finish()
+    }
+    /// Which rule stops the request; 0 for none.
+    fn stopped_by(rules: &str, uri: &str, content_type: &str, body: &str) -> u32 {
+        let mut t = Tx::new(Rc::new(load(rules).unwrap()), None);
+        t.connection(b"192.0.2.1", 1024, 8443, b"x");
+        t.request_line(b"POST", uri.as_bytes(), b"HTTP/1.1", b"");
+        t.request_header(b"Host", b"Shop.Example.:8443");
+        if !content_type.is_empty() {
+            t.request_header(b"Content-Type", content_type.as_bytes());
+        }
+        if !t.run(1) {
+            t.request_body(body.as_bytes(), false);
+            t.run(2);
+        }
+        t.verdict.map_or(0, |v| v.rule)
+    }
+
+    const RULE: &str = "MainRule \"str:evil\" \"msg:t\" \"mz:ARGS|BODY|URL\" \"s:$SQL:4\" id:1001;\n";
+    const CHECK: &str = "CheckRule \"$SQL >= 8\" BLOCK;\n";
+
+    #[test]
+    fn scores_add_up_to_a_block() {
+        let rules = format!("{RULE}{CHECK}");
+        assert_eq!(stopped_by(&rules, "/?a=evil", "", ""), 0);
+        assert_eq!(stopped_by(&rules, "/?a=evil+EVIL", "", ""), 4_200_000);
+        assert_eq!(stopped_by(&rules, "/?a=evil", "application/x-www-form-urlencoded", "b=evil"), 4_200_000);
+    }
+
+    #[test]
+    fn json_bodies_need_no_further_rule() {
+        assert_eq!(stopped_by(&format!("{RULE}{CHECK}"), "/", "application/json", r#"{"a":["evil","evil"]}"#), 4_200_000);
+    }
+
+    #[test]
+    fn whitelists_apply_where_they_say() {
+        let rules = |wl: &str| format!("{RULE}{wl}\n{CHECK}");
+        assert_eq!(stopped_by(&rules("BasicRule wl:1001 \"mz:$ARGS_VAR:a\";"), "/?a=evilevil", "", ""), 0);
+        assert_eq!(stopped_by(&rules("BasicRule wl:1001 \"mz:$ARGS_VAR:a\";"), "/?b=evilevil", "", ""), 4_200_000);
+        assert_eq!(stopped_by(&rules("BasicRule wl:0;"), "/?a=evilevil", "", ""), 0);
+        assert_eq!(stopped_by(&rules("BasicRule wl:-1001;"), "/?a=evilevil", "", ""), 4_200_000);
+    }
+
+    #[test]
+    fn mistakes_are_load_errors() {
+        for bad in [
+            "BasicRule wl:1000,-1015;", "BasicRule wl:0,1000;", "BasicRule wl:-0;", "BasicRule wl:x;", "CheckRule \"$SQL = 8\" BLOCK;",
+            "CheckRule \"$SQL >= 8\" MAYBE;", "MainRule \"str:x\" \"mz:NOWHERE\" id:1;", "MainRule \"mz:ARGS\" id:1;", "MainRule \"str:x\" \"mz:ARGS\" id:1",
+        ] {
+            assert!(load(bad).is_err(), "{bad}");
+        }
     }
 }

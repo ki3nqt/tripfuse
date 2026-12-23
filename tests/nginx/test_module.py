@@ -193,6 +193,11 @@ class Requests(Base):
             out = self.raw(b"POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: multipart/form-data; boundary=%s\r\nContent-Length: %d\r\n\r\n" % (kind.encode(), len(body)) + body)
             self.assertEqual(out[9:12], want, body)
 
+    def test_variables_about_the_connection(self):
+        self.start(rules=BASE + 'SecRule REQUEST_URI "@streq /port" "id:20,phase:1,deny,status:418,chain"\nSecRule SERVER_PORT "@streq %{REQUEST_HEADERS.X-Port}" "chain"\nSecRule REMOTE_PORT "@gt 0"\n')
+        self.assertEqual(self.curl("/port", "-H", f"X-Port: {self.port}"), "418")
+        self.assertEqual(self.curl("/port", "-H", "X-Port: 1"), "200")
+
     def test_two_content_types(self):
         self.start()
         self.assertEqual(self.curl("/", "-H", "Content-Type: application/x-www-form-urlencoded", "-H", "Content-Type: text/plain", "-d", "a=attack"), "400")

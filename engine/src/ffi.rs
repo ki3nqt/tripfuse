@@ -178,9 +178,9 @@ pub unsafe extern "C" fn tf_tx_free(t: *mut CTx) {
     }
 }
 #[no_mangle]
-pub unsafe extern "C" fn tf_tx_connection(t: *mut CTx, remote: Str, unique_id: Str) -> c_int {
+pub unsafe extern "C" fn tf_tx_connection(t: *mut CTx, remote: Str, remote_port: u16, server_port: u16, unique_id: Str) -> c_int {
     with(t, |t| {
-        t.tx.connection(remote.get(), unique_id.get());
+        t.tx.connection(remote.get(), remote_port, server_port, unique_id.get());
         OK
     })
 }

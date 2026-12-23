@@ -18,7 +18,7 @@ fn load(dir: &str, prefilter: bool) -> Rc<RuleSet> {
 
 fn hits(rules: &Rc<RuleSet>, uri: &[u8], cookie: &[u8], ctype: &[u8], body: &[u8]) -> Vec<(u32, Vec<u8>)> {
     let mut t = Tx::new(rules.clone(), Some(Mode::Detect));
-    t.connection(b"192.0.2.1", b"x");
+    t.connection(b"192.0.2.1", 1024, 80, b"x");
     t.request_line(b"POST", uri, b"HTTP/1.1", &[b"POST ", uri, b" HTTP/1.1"].concat());
     for (k, v) in [(&b"Host"[..], &b"localhost"[..]), (b"User-Agent", b"test"), (b"Accept", b"*/*"), (b"Cookie", cookie), (b"Content-Type", ctype)] {
         t.request_header(k, v);

@@ -19,7 +19,7 @@ fn main() {
     let t0 = Instant::now();
     for _ in 0..n {
         let mut t = Tx::new(rules.clone(), Some(Mode::On));
-        t.connection(b"192.0.2.1", b"x");
+        t.connection(b"192.0.2.1", 1024, 80, b"x");
         t.request_line(b"POST", uri.as_bytes(), b"HTTP/1.1", format!("POST {uri} HTTP/1.1").as_bytes());
         for (k, v) in [("Host", "shop.example"), ("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) Chrome/140.0"), ("Accept", "*/*"),
             ("Cookie", "session=8f14e45fceea167a5a36dedd4bea2543; theme=dark; lang=en"), ("Content-Type", &a[2]), ("Content-Length", &body.len().to_string())] {
