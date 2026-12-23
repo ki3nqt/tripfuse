@@ -33,6 +33,27 @@ Looked at on 2026-12-23. Descriptions come from the projects' own pages unless a
 | [go-away](https://git.gammaspectra.live/git/go-away) | Challenge proxy with softer methods | Same |
 | Nepenthes | Tarpit of endless pages for crawlers | Decoys share the idea; we answer 404 and spend nothing on it |
 
+## Deceiving automated attackers
+
+Read, not run by us.
+
+| Source | What it says | What we took from it |
+|---|---|---|
+| [Lurensic](https://github.com/agenticslabs-xyz/lurensic) (Rust, Apache-2.0, inside Node applications) | Decoy files, API and JSON fields. Planted values are the same for every visitor and derived from a secret; readers are recorded per file | Both, [ADR 11](adr/0011-decoy-files.md). It also signs its decoys' JWT secret into tokens it recognises: an idea for later |
+| [Optional Traps](https://arxiv.org/abs/2611.19295) | 60 sessions with a small model: repairing the weakness did all the prevention, decoys added detection in 19 of 20. A legitimate agent took the bait too | Holds end by themselves; readers are not punished |
+| [Rouxii](https://arxiv.org/abs/2609.26555) | Told to look for honeypots, an attacking agent recognised 97% instead of 19%, by static values and contradictions | No content that comes with this repository; headers like a static file |
+| [Blacksea](https://github.com/cracken-ai/blacksea) | Bait that runs code on the attacker's machine | Nothing. It can hit the wrong machine, and it is not lawful everywhere |
+
+## Other ways to build it
+
+| Project | Idea | For us |
+|---|---|---|
+| CrowdSec | Certain rules answer at once, doubtful ones run on a copy after the response | Would need a thread pool in nginx, or it still occupies the worker |
+| [libddwaf](https://github.com/DataDog/libddwaf) (C++, Datadog) | Every evaluation has a time budget | Worth having, but the rest of the request must then be refused, not waved through |
+| [Tempesta FW](https://github.com/tempesta-tech/tempesta) (kernel module) | TLS and HTTP fingerprints instead of addresses, logs analysed in ClickHouse, clients blocked by fingerprint | Fingerprint as a field in events first |
+| [Zen](https://github.com/AikidoSec/firewall-node) | Runs in the application and sees whether input reaches a query | Not possible from nginx |
+| [PingWAF](https://github.com/shuaiZend/PingWAF), [Pingoo](https://github.com/pingooio/pingoo) (Rust) | Replace nginx; PingWAF distributes policies to many nodes | Another target. PingWAF has a policy for post-quantum key exchange too |
+
 ## Strengths and weaknesses
 
 From the projects' own documents and repositories on 2026-12-23. We have only measured ModSecurity and compared decisions with NAXSI; nothing else here was run by us.
@@ -49,7 +70,7 @@ From the projects' own documents and repositories on 2026-12-23. We have only me
 | CrowdSec | Shared reputation, decisions distributed to many servers, runs CRS through Coraza | nginx asks a separate service through Lua. By default requests pass if that service fails |
 | [F5's commercial module for NGINX](https://docs.nginx.com/waf/fundamentals/technical-specifications/) | Widest feature list: maintained signatures and threat campaigns, bot signatures, GraphQL, gRPC, JWT, data masking, staged signatures | Commercial, for NGINX Plus and its ingress controller. Closed source, so it cannot be examined |
 
-No other project in this list documents Web Bot Auth or a policy for post-quantum key exchange in the pages we read. That is not proof that they lack it.
+No other project in this table documents Web Bot Auth in the pages we read. That is not proof that they lack it. A policy for post-quantum key exchange is no longer special: PingWAF has one.
 
 ## Gaps
 
@@ -70,7 +91,7 @@ What an enterprise site needs and tripfuse does not have yet. **A** blocks produ
 | C | No JWT checks, no data masking in responses | Not supported | F5 |
 | C | HTTP/3 and WebSocket messages not tested, compressed responses not read | README, known limits | - |
 
-What sets tripfuse apart, to be kept: rules from two formats load unchanged or not at all, one scan for all rules, agents proven by signature, decoys and holds that end, and a policy for post-quantum key exchange. Being faster than ModSecurity alone is not special, zentinel-modsec reports that too.
+What sets tripfuse apart, to be kept: rules from two formats load unchanged or not at all, one scan for all rules, agents proven by signature, and decoys whose credentials are recognised when they come back. Being faster than ModSecurity alone is not special, zentinel-modsec reports that too.
 
 ## Building blocks
 

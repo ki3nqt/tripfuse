@@ -12,6 +12,7 @@
 typedef struct tf_rules tf_rules;
 typedef struct tf_tx tf_tx;
 typedef struct tf_list tf_list;
+typedef struct tf_decoys tf_decoys;
 
 typedef struct {
     const unsigned char *data;
@@ -26,10 +27,24 @@ typedef struct {
 } tf_verdict;
 
 typedef struct {
+    unsigned char  addr[16];
+    uint64_t       file;
+    int64_t        when;
+} tf_fetch;
+
+typedef struct {
     tf_str  time, client, method, host, path, action, reason, agent;
     int     status;
     int     post_quantum;   /* 1 yes, 0 no, -1 unknown */
+    const tf_fetch *fetched_by;  /* `when` in seconds before now */
+    size_t  fetched_n;
 } tf_event;
+
+typedef struct {
+    tf_str    body;
+    uint64_t  id;
+    int64_t   modified;
+} tf_file;
 
 tf_rules *tf_rules_new(void);
 void      tf_rules_free(tf_rules *r);
@@ -66,5 +81,13 @@ tf_list *tf_list_new(void);
 void     tf_list_free(tf_list *l);
 int      tf_list_add(tf_list *l, const char *value, int is_file, char *err, size_t len);
 int      tf_list_has(const tf_list *l, const unsigned char *addr);
+
+tf_decoys *tf_decoys_new(const char *secrets, char *err, size_t len);
+void       tf_decoys_free(tf_decoys *d);
+int        tf_decoys_add(tf_decoys *d, const char *path, const char *file, char *err, size_t len);
+int        tf_decoys_find(const tf_decoys *d, tf_str path, tf_file *out);
+int        tf_tx_watch(tf_tx *t, const tf_decoys *d);
+int        tf_tx_planted(tf_tx *t, uint64_t *files, size_t max, int *deliberate);
+int        tf_tx_from_elsewhere(tf_tx *t);
 
 #endif

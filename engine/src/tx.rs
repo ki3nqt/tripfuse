@@ -1,6 +1,7 @@
 //! One transaction: collects variables, runs the rules, remembers the outcome.
 
 use crate::body;
+use crate::decoys::{Decoys, Used};
 use crate::seclang::*;
 use crate::transform::{self, find, T};
 use std::collections::HashMap;
@@ -21,6 +22,8 @@ struct Text {
     bytes: Bytes,
     /// Rule bits this text could match, once scanned.
     bits: Option<Rc<[u64]>>,
+    /// Searched for planted values.
+    searched: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -89,6 +92,11 @@ pub struct Tx {
     content_types: usize,
     body_failed: bool,
     resp_type: Vec<u8>,
+    /// Looked for in every value of the request, as the rules see it.
+    decoys: Option<Rc<Decoys>>,
+    pub used: Used,
+    /// Nothing of the request is still to come.
+    complete: bool,
     /// Time spent per rule, for examples/profile.rs.
     #[cfg(feature = "trace")]
     pub trace: std::rc::Rc<std::cell::RefCell<HashMap<u32, u128>>>,
@@ -149,12 +157,18 @@ impl Tx {
             hits: vec![], verdict: None, would: None, allow_all: false, allow_request: false,
             removed: Default::default(), excluded: vec![], processor: None, force_body: false,
             body_access: c.body_access, resp_access: c.resp_access, remote: None, content_type: vec![], content_types: 0, body_failed: false,
-            resp_type: vec![], #[cfg(feature = "trace")] trace: Default::default(), rules,
+            resp_type: vec![], decoys: None, used: Used::default(), complete: false, #[cfg(feature = "trace")] trace: Default::default(), rules,
         }
     }
 
     fn put(&mut self, var: Var, key: &[u8], val: &[u8]) {
         let text = self.intern(val);
+        if let Some(d) = self.decoys.as_ref().filter(|_| !self.complete) {
+            // The text may be known already as what a rule decoded.
+            if !std::mem::replace(&mut self.texts[text as usize].searched, true) {
+                d.look(val, &mut self.used);
+            }
+        }
         self.vals.push(Val { key: key.into(), text });
         self.vars[var as usize].push(self.vals.len() as u32 - 1);
     }
@@ -165,7 +179,7 @@ impl Tx {
         let bytes: Bytes = bytes.into();
         let i = self.texts.len() as u32;
         self.index.insert(bytes.clone(), i);
-        self.texts.push(Text { bytes, bits: None });
+        self.texts.push(Text { bytes, bits: None, searched: false });
         self.done.resize(self.texts.len() * self.rules.chains.len(), 0);
         self.steps.push([0; transform::COUNT]);
         i
@@ -192,6 +206,29 @@ impl Tx {
     }
 
     // -------------------------------------------------------------- input
+
+    /// Call before anything of the request is passed in.
+    pub fn watch(&mut self, decoys: Rc<Decoys>) {
+        self.decoys = Some(decoys);
+    }
+
+    pub fn decoy_path(&self, id: u64) -> &str {
+        self.decoys.as_ref().map_or("", |d| d.path(id))
+    }
+
+    /// Did a page of somebody else make a browser send this request? Browsers
+    /// say so; other clients can claim it, which only spares them a hold.
+    pub fn from_elsewhere(&self) -> bool {
+        let header = |name: &[u8]| self.vars[Var::ReqHeaders as usize].iter().map(|v| &self.vals[*v as usize])
+            .find(|v| v.key.eq_ignore_ascii_case(name)).map(|v| &self.texts[v.text as usize].bytes[..]);
+        if header(b"sec-fetch-site").is_some_and(|s| s != b"same-origin" && s != b"none") {
+            return true;
+        }
+        header(b"origin").is_some_and(|o| {
+            let host = o.windows(3).position(|w| w == b"://").map(|n| &o[n + 3..]);
+            host.is_none() || !host.zip(header(b"host")).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        })
+    }
 
     pub fn connection(&mut self, remote: &[u8], remote_port: u16, server_port: u16, unique_id: &[u8]) {
         self.set(Var::RemotePort, remote_port.to_string().as_bytes());
@@ -243,6 +280,9 @@ impl Tx {
     pub fn request_header(&mut self, name: &[u8], value: &[u8]) {
         self.put(Var::ReqHeaders, name, value);
         self.put(Var::ReqHeadersNames, name, name);
+        if let Some(d) = &self.decoys {
+            d.look_header(name, value, &mut self.used);
+        }
         if name.eq_ignore_ascii_case(b"cookie") {
             for c in value.split(|b| *b == b';') {
                 let c = transform::trim_blank(c);
@@ -267,6 +307,7 @@ impl Tx {
     }
 
     pub fn response_status(&mut self, status: u16, protocol: &[u8]) {
+        self.complete = true;
         self.set(Var::RespStatus, status.to_string().as_bytes());
         self.set(Var::RespProtocol, protocol);
     }

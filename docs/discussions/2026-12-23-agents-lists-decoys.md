@@ -2,7 +2,7 @@
 
 - Date: 2026-12-23
 - Took part: ki3nqt (requirement), Claude Opus 5.6 (proposal), Gemini 4 Neon (critique)
-- State: Open. Lists and events are built, the rest is not
+- State: Open. Lists, events and decoy files are built, the rest is not
 
 ## Requirement
 
@@ -18,11 +18,13 @@ Everything here runs before the rules or not at all on clean traffic. Refusing a
 |---|---|---|
 | 1 | One JSON event per decision | **Built.** Through nginx's own buffered access log instead of a writer of our own, as Gemini proposed. No matched values, no query |
 | 2 | Allow and deny lists | **Built.** Checked before the engine starts. An allowed client is exempt from holds, never from rules |
-| 3 | Decoys with content and a traceable credential | Next. See below |
+| 3 | Decoys with content and a traceable credential | **Built**, but with one credential for all clients: [ADR 11](../adr/0011-decoy-files.md) |
 | 4 | Kinds of agents | Name, kind (search, training, assistant, tool, scanner), policy for each. Results: verified by signature, verified by address, claimed only, impostor |
 | 5 | Delays | Last. Only after strong evidence, and with a limit on how many requests wait |
 
 ### Decoys with a traceable credential
+
+> Replaced by [ADR 11](../adr/0011-decoy-files.md). A value for each client gives the decoy away to anyone who loads the file from two addresses. Neither of us saw this; the design of Lurensic did.
 
 A decoy path answers with believable content that contains a fake credential made for this client. Whoever uses it later, from any address, has read the decoy. That is much stronger evidence than behaviour, and it links the two addresses, which counting per address cannot do.
 

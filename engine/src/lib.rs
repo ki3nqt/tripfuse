@@ -2,6 +2,7 @@
 pub mod agent;
 mod bestfit;
 pub mod body;
+pub mod decoys;
 pub mod ffi;
 pub mod lists;
 mod naxsi;

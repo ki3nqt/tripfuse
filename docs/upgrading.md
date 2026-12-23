@@ -1,5 +1,10 @@
 # Upgrading
 
+## After the decoy files of 2026-12-23
+
+- **Restart nginx, do not only reload it.** The tracker zone has a new layout, and a reload keeps the old memory.
+- `$tripfuse_action` can be `answered`, and the event has the fields `planted` and `fetched_by`. Nothing changes without `tripfuse_decoy_file`.
+
 ## After the performance work of 2026-12-23
 
 - In detection mode `$tripfuse_action` is now `detected` as well when a decoy, a hold, a list or the key exchange policy would have refused the request. Before, only rules counted.

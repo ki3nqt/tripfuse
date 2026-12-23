@@ -14,7 +14,7 @@ nginx users mostly choose between ModSecurity, which runs almost every rule on e
 | **Fast on clean traffic** | One scan decides which of the hundreds of rules could match at all. The others never run |
 | **Safe with hostile input** | Parsing and matching are written in Rust, and regular expressions run in linear time. The C module only connects the engine to nginx |
 | **Legitimate agents** | Prove who they are with signed requests ([Web Bot Auth](https://datatracker.ietf.org/doc/draft-ietf-webbotauth-httpsig-protocol/)). The rules still apply to them |
-| **Hostile agents** | Are judged by behaviour: touching decoy paths, or probing at machine speed. A client is held for a limited time, and one behavioural signal alone is never enough |
+| **Hostile agents** | Are judged by behaviour: touching decoy paths, using credentials planted in decoy files, or probing at machine speed. A client is held for a limited time, and one behavioural signal alone is never enough |
 | **Post-quantum TLS** | nginx and OpenSSL do the cryptography. tripfuse shows which clients still use classical key exchange, and can require a hybrid one per location |
 
 ## How it works
@@ -86,13 +86,15 @@ server {
 | `tripfuse_fail_open on \| off` | Pass requests if the engine fails. Default `off` |
 | `tripfuse_agents FILE` | Accepted agents and their Ed25519 keys, [example](examples/agents.json) |
 | `tripfuse_decoy PATH ...` | Paths nobody should open. The answer is 404 and the client is held |
+| `tripfuse_decoy_file PATH FILE` | A decoy that answers with the content of FILE and planted credentials, see [below](#decoy-files). In `http` and `server` |
+| `tripfuse_decoy_secret FILE` | Secret from which planted credentials are made, at least 32 characters. Further lines hold earlier secrets that are still recognised |
 | `tripfuse_deny NETWORK \| FILE ... \| off` | Refuse these clients before any rule runs. A file has one network per line, `#` starts a comment |
 | `tripfuse_allow NETWORK \| FILE ... \| off` | Never hold these clients, and let them in although they are on the deny list. The rules still apply to them |
 | `tripfuse_tracker_zone NAME:SIZE` | Shared memory for client behaviour, in `http` |
 | `tripfuse_tracker zone=NAME [window=60s] [paths=60] [errors=30] [hits=5] [hold=10m] \| off` | Hold a client when two of the three limits are reached |
 | `tripfuse_pqc off \| log \| require` | Policy for post-quantum key exchange |
 
-Variables for logs: `$tripfuse_action`, `$tripfuse_rule`, `$tripfuse_score`, `$tripfuse_agent`, `$tripfuse_pqc`, `$tripfuse_event`, `$tripfuse_log`. Variables for rules: `TX:agent`, `TX:agent_id`, `TX:tls_group`, `TX:pqc`, `TX:decoy`, `TX:client_paths`, `TX:client_errors`, `TX:client_hits`.
+Variables for logs: `$tripfuse_action`, `$tripfuse_rule`, `$tripfuse_score`, `$tripfuse_agent`, `$tripfuse_pqc`, `$tripfuse_event`, `$tripfuse_log`. Variables for rules: `TX:agent`, `TX:agent_id`, `TX:tls_group`, `TX:pqc`, `TX:decoy`, `TX:decoy_credential`, `TX:client_paths`, `TX:client_errors`, `TX:client_hits`.
 
 ### Events for other systems
 
@@ -107,7 +109,25 @@ access_log logs/tripfuse.json tripfuse_json buffer=64k flush=1s if=$tripfuse_log
 {"time":"2026-01-01T12:00:00+00:00","client":"192.0.2.1","method":"GET","host":"shop.example","path":"/a","status":403,"action":"blocked","reason":"rule","score":5,"rules":[{"id":942100,"in":"ARGS:q"}],"rules_total":2}
 ```
 
-`action` is `blocked`, `detected` or `passed`. `reason` is `rule`, `denied` (deny list), `decoy`, `held`, `key_exchange`, `size` or `error`. `agent` and `post_quantum` appear when known. The event names the places where rules matched instead of the values, and leaves out the query, because both can hold personal data. Names of parameters, cookies and paths come from the client, though: a cookie sent without a name appears with its text as the name. At most 16 rules are listed; `rules_total` has the full number. Use `escape=none`: the object is escaped already.
+`action` is `blocked`, `detected`, `passed` or `answered` (with a decoy file). `reason` is `rule`, `denied` (deny list), `decoy`, `decoy_credential`, `held`, `key_exchange`, `size` or `error`. `agent` and `post_quantum` appear when known. The event names the places where rules matched instead of the values, and leaves out the query, because both can hold personal data. Names of parameters, cookies and paths come from the client, though: a cookie sent without a name appears with its text as the name. At most 16 rules are listed; `rules_total` has the full number. Use `escape=none`: the object is escaped already.
+
+### Decoy files
+
+```nginx
+tripfuse_decoy_secret /etc/tripfuse/decoy.secret;        # openssl rand -hex 32
+tripfuse_decoy_file   /.env             /etc/tripfuse/decoys/env;
+tripfuse_decoy_file   /old/deploy.yml   /etc/tripfuse/decoys/deploy.yml;
+```
+
+In a file, `{{DB_PASSWORD:24}}` becomes 24 letters and digits. `{{NAME:LENGTH:KIND}}` also knows the kinds `hex` and `base32` (capitals and 2 to 7). The values are the same for every client and differ between installations. Nothing happens to a client that reads the file. A request that contains one of the values, anywhere the rules look or in Basic credentials, is refused, and the event says which value it was and who had downloaded it:
+
+```json
+{"client":"203.0.113.9","path":"/api","status":403,"action":"blocked","reason":"decoy_credential","planted":["DB_PASSWORD"],"fetched_by":[{"client":"192.0.2.1","path":"/.env","seconds_ago":840}]}
+```
+
+The sender is also held if the value came in `Authorization: Bearer`, `X-Api-Key` or `X-Auth-Token`. Elsewhere, a link on another site could have made an innocent browser send it. The addresses in `fetched_by` could have passed the value on, no more than that; they need `tripfuse_tracker`.
+
+Write your own files and make them fit your application. The one in [examples](examples/decoys/env) is public, so attackers know it. Do not use the names of real accounts, and see that no credential in the file works anywhere. Choose paths that are public: the file is sent without the password or `allow` rules of its location. All rules except those about the path apply to the request. A `server` with files of its own does not get those of `http`. In `detect` mode the files are not sent. The reasons are in [ADR 11](docs/adr/0011-decoy-files.md).
 
 ### NAXSI rules
 

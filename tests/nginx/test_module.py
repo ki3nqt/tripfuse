@@ -693,6 +693,155 @@ class Events(Base):
         self.assertEqual((seen[2]["rules_total"], len(seen[2]["rules"])), (31, 16))
 
 
+class DecoyFiles(Base):
+    """Decoys that answer with content, and what happens when it is used."""
+    HTTP = Events.HTTP + " tripfuse_decoy_secret secret; tripfuse_decoy_file /.env env; tripfuse_decoy_file /old/config.yml yml;"
+    WHERE = "tripfuse on; tripfuse_rules_file rules.conf; tripfuse_tracker zone=t hold=2s;"
+    events = Events.events
+
+    def begin(self, where=WHERE, rules=BASE, **more):
+        (self.dir / "secret").write_text("s" * 40 + "\n")
+        (self.dir / "env").write_text("DB_PASSWORD={{DB_PASSWORD:24}}\nAPI_KEY={{API_KEY:40}}\n")
+        (self.dir / "yml").write_text("key: {{OTHER:32:hex}}\n")
+        self.start(http=self.HTTP.format(dir=self.dir), location=where, rules=rules, **more)
+
+    def as_client(self, ip, path="/", *args):
+        return self.curl(path, "-H", f"X-Real-IP: {ip}", *args)
+
+    def fetch(self, ip="192.0.2.1", path="/.env", *args):
+        self.assertEqual(self.as_client(ip, path, *args), "200")
+        return dict(re.findall(r"(\w+)[=:] ?(\w+)", self.body().decode()))
+
+    def test_content_is_the_same_for_everyone_and_nobody_is_held_for_reading(self):
+        self.begin(rules=BASE + 'SecRule REQUEST_URI "@contains .env" "id:50,phase:1,deny"\n')
+        first = self.fetch("192.0.2.1")
+        self.assertEqual((len(first["DB_PASSWORD"]), len(first["API_KEY"])), (24, 40))
+        self.assertEqual(self.fetch("192.0.2.2"), first)
+        self.assertEqual(self.as_client("192.0.2.1"), "200")
+        self.assertEqual([p for p, _ in Backend.seen], ["/"])
+        self.assertEqual([(e["action"], e["reason"], e["status"]) for e in self.events()], [("answered", "decoy", 200)] * 2)
+
+    def test_answer_looks_like_a_static_file(self):
+        (self.dir / "html").mkdir()
+        (self.dir / "html" / "real").write_text("x" * 20)
+        self.begin(server="location = /real { }")
+        def heads(path, *args):
+            out = subprocess.run(["curl", "-s", "-o", "/dev/null", "-D", "-", *args, f"http://127.0.0.1:{self.port}{path}"], capture_output=True, text=True).stdout
+            return [line.split(":")[0] if ":" in line else line for line in out.splitlines()]
+        for args in ([], ["-I"], ["-r", "0-3"], ["-d", "a=1"], ["-H", "If-Modified-Since: Fri, 01 Jan 2100 00:00:00 GMT"], ["-H", "If-None-Match: x"]):
+            self.assertEqual(heads("/.env", *args), heads("/real", *args), args)
+
+    def test_use_is_refused_and_names_who_read_the_file(self):
+        self.begin()
+        key = self.fetch("192.0.2.1")["API_KEY"]
+        self.fetch("2001:db8::7")
+        self.fetch("192.0.2.3", "/old/config.yml")
+        self.assertEqual(self.as_client("192.0.2.9", "/api", "-H", f"Authorization: Bearer {key}"), "403")
+        self.assertEqual(self.as_client("192.0.2.9"), "403")
+        # Only reported: anyone could have been made to download it.
+        self.assertEqual(self.as_client("192.0.2.1"), "200")
+        used = self.events()[3]
+        self.assertEqual((used["reason"], used["planted"]), ("decoy_credential", ["API_KEY"]))
+        self.assertEqual(sorted((f["client"], f["path"]) for f in used["fetched_by"]), [("192.0.2.1", "/.env"), ("2001:db8::7", "/.env")])
+        self.assertLess(used["fetched_by"][0]["seconds_ago"], 30)
+        self.assertNotIn(key, self.log("events.log") + self.log())
+        self.assertEqual([p for p, _ in Backend.seen], ["/"])
+        time.sleep(3.1)
+        self.assertEqual(self.as_client("192.0.2.9"), "200")
+
+    def test_every_way_to_send_it_is_noticed(self):
+        self.begin()
+        key = self.fetch()["DB_PASSWORD"]
+        hidden = "%%%02x" % ord(key[0]) + key[1:]
+        basic = lambda s: base64.b64encode(s.encode()).decode().rstrip("=")
+        ways = [["/?k=" + key], ["/?k=" + hidden], ["/" + key], ["/", "-H", f"Cookie: s={key}"], ["/", "-H", f"X-Anything: a{key}b"],
+                ["/", "-H", f"authorization: basic {basic('admin:' + key)}"], ["/", "-d", "user=a&p=" + hidden], ["/", "-F", "p=" + key],
+                ["/", "-H", "Content-Type: application/json", "-d", '{"p":"\\u%04x%s"}' % (ord(key[0]), key[1:])], ["/", "-H", "Content-Type: text/plain", "-d", key]]
+        for way in ways:
+            self.assertEqual(self.as_client("192.0.2.9", *way), "403", way)
+            # A link or form can do all of this, so the sender is not held.
+            self.assertEqual(self.as_client("192.0.2.9"), "200", way)
+        self.assertEqual({p for p, _ in Backend.seen}, {"/"})
+        self.assertEqual([e["reason"] for e in self.events()[1:]], ["decoy_credential"] * len(ways))
+
+    def test_other_pages_cannot_get_their_visitors_held(self):
+        self.begin()
+        key = self.fetch()["API_KEY"]
+        for args in (["-H", f"Accept-Language: {key}"], ["-H", f"Authorization: Bearer {key}", "-H", "Sec-Fetch-Site: cross-site"],
+                     ["-H", f"Authorization: Bearer {key}", "-H", "Origin: https://elsewhere.test"], ["-H", f"X-Original-URL: /?{key}"]):
+            self.assertEqual(self.as_client("192.0.2.9", "/", *args), "403", args)
+            self.assertEqual(self.as_client("192.0.2.9"), "200", args)
+        # Nor named as readers.
+        self.fetch("192.0.2.8", "/.env", "-H", "Sec-Fetch-Site: cross-site")
+        self.as_client("192.0.2.9", "/", "-H", f"X-Api-Key: {key}")
+        self.assertEqual([f["client"] for f in self.events()[-1]["fetched_by"]], ["192.0.2.1"])
+        self.assertEqual(self.as_client("192.0.2.9"), "403")
+
+    def test_links_on_other_pages_do_not_count_as_probing(self):
+        self.begin(where=self.WHERE.replace("zone=t", "zone=t paths=5 errors=5"))
+        key = self.fetch()["API_KEY"]
+        for i in range(12):
+            self.assertEqual(self.as_client("192.0.2.9", f"/p{i}?k={key}"), "403")
+        self.assertEqual(self.as_client("192.0.2.9"), "200")
+
+    def test_attacks_and_held_clients_get_the_same_answer_as_elsewhere(self):
+        proxy = f"proxy_pass http://127.0.0.1:{self.backend.server_port};"
+        self.begin(server=f"error_page 403 @err; location @err {{ {proxy} }}")
+        self.assertEqual(self.as_client("192.0.2.1", "/.env?a=attack"), "403")
+        key = self.fetch()["API_KEY"]
+        self.assertEqual(self.as_client("192.0.2.9", "/", "-H", f"X-Api-Key: {key}"), "403")
+        self.assertEqual(self.as_client("192.0.2.9", "/.env"), "403")
+        self.assertEqual(Backend.seen, [])
+        self.assertEqual([(e["action"], e["reason"]) for e in self.events()],
+                         [("blocked", "rule"), ("answered", "decoy"), ("blocked", "decoy_credential"), ("blocked", "held")])
+
+    def test_value_that_a_rule_decoded_before(self):
+        self.begin(rules=BASE + 'SecRule REQUEST_HEADERS "@contains zzz" "id:51,phase:1,pass,nolog,t:urlDecodeUni"\n')
+        key = self.fetch()["API_KEY"]
+        hidden = "%%%02x" % ord(key[0]) + key[1:]
+        self.assertEqual(self.as_client("192.0.2.9", "/", "-H", f"X-A: {hidden}", "-H", "X-B: %7a", "-H", "Content-Type: application/json", "-d", json.dumps({"k": key})), "403")
+
+    def test_many_readers_of_one_file_do_not_push_out_those_of_another(self):
+        self.begin()
+        other = self.fetch("192.0.2.200", "/old/config.yml")["key"]
+        for i in range(40):
+            key = self.fetch(f"198.51.100.{i}")["API_KEY"]
+        self.as_client("192.0.2.9", "/?k=" + other)
+        self.as_client("192.0.2.9", "/?k=" + key)
+        first, second = self.events()[-2:]
+        self.assertEqual(([f["client"] for f in first["fetched_by"]], len(second["fetched_by"])), (["192.0.2.200"], 8))
+
+    def test_detection_mode_sends_nothing_but_reports_use(self):
+        self.begin()
+        key = self.fetch()["API_KEY"]
+        self.stop()
+        self.begin(where=self.WHERE.replace("on", "detect", 1))
+        self.assertEqual(self.as_client("192.0.2.1", "/.env"), "200")
+        self.assertEqual(self.body(), b"ok")
+        self.assertEqual(self.as_client("192.0.2.1", "/?k=" + key), "200")
+        self.assertEqual([(e["action"], e["reason"]) for e in self.events()][-2:], [("detected", "decoy"), ("detected", "decoy_credential")])
+
+    def test_redirect_from_a_trial_location_into_a_strict_one(self):
+        self.begin(server="location /trial { tripfuse detect; tripfuse_rules_file rules.conf; try_files /nope /strict; }\n"
+                          f"location /strict {{ tripfuse on; tripfuse_rules_file rules.conf; proxy_pass http://127.0.0.1:{self.backend.server_port}; }}")
+        key = self.fetch()["API_KEY"]
+        self.assertEqual(self.as_client("192.0.2.1", "/trial"), "200")
+        self.assertEqual(self.as_client("192.0.2.1", "/trial?k=" + key), "403")
+
+    def test_mistakes_stop_the_start(self):
+        (self.dir / "s").write_text("s" * 40)
+        (self.dir / "weak").write_text("s")
+        (self.dir / "plain").write_text("nothing planted")
+        (self.dir / "good").write_text("{{A:20}}")
+        for text, why in (("tripfuse_decoy_file /a good;", "needs tripfuse_decoy_secret"), ("tripfuse_decoy_secret weak; tripfuse_decoy_file /a good;", "at least 32"),
+                          ("tripfuse_decoy_secret s; tripfuse_decoy_file /a plain;", "NAME:LENGTH"), ("tripfuse_decoy_secret s; tripfuse_decoy_file /a nosuch;", "nosuch"),
+                          ("tripfuse_decoy_secret s; tripfuse_decoy_file /a good; tripfuse_decoy_file /a good;", "twice"),
+                          ("tripfuse_decoy_secret s; tripfuse_decoy_file /a good; tripfuse_decoy /a;", "tripfuse_decoy and")):
+            r = self.start(server=text, check=False)
+            self.assertNotEqual(r.returncode, 0, text)
+            self.assertIn(why, r.stderr)
+
+
 class Tls(Base):
     def setUp(self):
         super().setUp()

@@ -6,10 +6,12 @@
 #![allow(clippy::missing_safety_doc)]
 
 use crate::agent::{Agent, Registry, Request};
+use crate::decoys::Decoys;
 use crate::lists::List;
 use crate::seclang::{Mode, Parser, RuleSet, SEVERITIES};
 use crate::tx::{Action, Tx, Verdict};
 use std::ffi::{c_char, c_int, CStr};
+use std::net::Ipv6Addr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::rc::Rc;
@@ -376,6 +378,14 @@ pub unsafe extern "C" fn tf_tx_log(t: *const CTx, i: usize, buf: *mut u8, len: u
     n
 }
 
+/// A client that downloaded a decoy file.
+#[repr(C)]
+pub struct Fetch {
+    addr: [u8; 16],
+    file: u64,
+    when: i64, // seconds ago in an event
+}
+
 /// What the module knows about a request, for tf_tx_event.
 #[repr(C)]
 pub struct Event {
@@ -389,6 +399,8 @@ pub struct Event {
     agent: Str,
     status: c_int,
     post_quantum: c_int, // 1 yes, 0 no, -1 unknown
+    fetched_by: *const Fetch,
+    fetched_n: usize,
 }
 
 fn json(out: &mut String, name: &str, value: &[u8], max: usize) {
@@ -425,6 +437,21 @@ fn event(e: &Event, tx: Option<&Tx>, hits: usize) -> String {
         let _ = write!(o, "\"post_quantum\":{},", e.post_quantum != 0);
     }
     if let Some(tx) = tx {
+        if !tx.used.names.is_empty() {
+            let _ = write!(o, "\"planted\":[\"{}\"],", tx.used.names.join("\",\""));
+            // SAFETY: as above.
+            let from = if e.fetched_by.is_null() { &[] } else { unsafe { std::slice::from_raw_parts(e.fetched_by, e.fetched_n) } };
+            o.push_str("\"fetched_by\":[");
+            for f in from {
+                let _ = write!(o, "{{\"client\":\"{}\",", Ipv6Addr::from(f.addr).to_canonical());
+                json(&mut o, "path", tx.decoy_path(f.file).as_bytes(), 100);
+                let _ = write!(o, "\"seconds_ago\":{}}},", f.when.max(0));
+            }
+            if o.ends_with(',') {
+                o.pop();
+            }
+            o.push_str("],");
+        }
         let score = tx.get_tx("blocking_inbound_anomaly_score").and_then(|s| std::str::from_utf8(s).ok()?.parse::<i64>().ok());
         if let Some(score) = score {
             let _ = write!(o, "\"score\":{score},");
@@ -496,6 +523,76 @@ pub unsafe extern "C" fn tf_list_has(l: *const List, addr: *const [u8; 16]) -> c
         (Some(l), Some(a)) => l.has((*a).into()) as c_int,
         _ => 0,
     }
+}
+
+#[repr(C)]
+pub struct CFile {
+    body: Str,
+    id: u64,
+    modified: i64,
+}
+
+/// Secrets are read from a file, one per line. Null on error.
+#[no_mangle]
+pub unsafe extern "C" fn tf_decoys_new(secrets: *const c_char, err: *mut c_char, len: usize) -> *mut Rc<Decoys> {
+    let mut made = std::ptr::null_mut();
+    loading(err, len, || {
+        let path = text(secrets).ok_or("not UTF-8")?;
+        let secrets = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+        made = Box::into_raw(Box::new(Rc::new(Decoys::new(&secrets).map_err(|e| format!("{path}: {e}"))?)));
+        Ok(())
+    });
+    made
+}
+#[no_mangle]
+pub unsafe extern "C" fn tf_decoys_free(d: *mut Rc<Decoys>) {
+    if !d.is_null() {
+        drop(Box::from_raw(d));
+    }
+}
+/// Only before the first transaction.
+#[no_mangle]
+pub unsafe extern "C" fn tf_decoys_add(d: *mut Rc<Decoys>, path: *const c_char, file: *const c_char, err: *mut c_char, len: usize) -> c_int {
+    loading(err, len, || {
+        let d = d.as_mut().and_then(Rc::get_mut).ok_or("decoys are in use")?;
+        let (path, file) = (text(path).ok_or("not UTF-8")?, text(file).ok_or("not UTF-8")?);
+        d.load(path, Path::new(file)).and_then(|()| d.finish()).map_err(|e| format!("{file}: {e}"))
+    })
+}
+/// Returns 1 and fills `out` if `path` is a decoy with content.
+#[no_mangle]
+pub unsafe extern "C" fn tf_decoys_find(d: *const Rc<Decoys>, path: Str, out: *mut CFile) -> c_int {
+    let Some(f) = d.as_ref().and_then(|d| Some(&d.files[d.find(path.get())?])) else { return 0 };
+    put(out, CFile { body: Str { data: f.body.as_ptr(), len: f.body.len() }, id: f.id, modified: f.modified });
+    1
+}
+/// Looks for planted values from now on. Call before the request line.
+#[no_mangle]
+pub unsafe extern "C" fn tf_tx_watch(t: *mut CTx, d: *const Rc<Decoys>) -> c_int {
+    with(t, |t| {
+        let Some(d) = d.as_ref() else { return ERROR };
+        t.tx.watch(d.clone());
+        OK
+    })
+}
+/// How many decoy files the planted values seen so far come from, at most
+/// `max`; `files` gets their ids. `deliberate` is 1 if no page of somebody else
+/// can have made a browser send them.
+#[no_mangle]
+pub unsafe extern "C" fn tf_tx_planted(t: *mut CTx, files: *mut u64, max: usize, deliberate: *mut c_int) -> c_int {
+    with(t, |t| {
+        let used = &t.tx.used;
+        put(deliberate, (used.deliberate && !t.tx.from_elsewhere()) as c_int);
+        let n = used.files.len().min(max);
+        if !files.is_null() {
+            std::ptr::copy_nonoverlapping(used.files.as_ptr(), files, n);
+        }
+        n as c_int
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn tf_tx_from_elsewhere(t: *mut CTx) -> c_int {
+    with(t, |t| t.tx.from_elsewhere() as c_int)
 }
 
 #[cfg(test)]

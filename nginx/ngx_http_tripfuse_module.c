@@ -21,8 +21,13 @@
 
 #define PATH_WORDS   4      /* 256-bit map of distinct paths */
 
+#define FETCHES      128    /* remembered downloads of decoy files, */
+#define FETCHES_FILE 16     /* of one file, */
+#define FETCHES_SENT 8      /* and in one event */
+
 /* Why a request was refused, or would have been. */
-enum { NO_REASON, REASON_RULE, REASON_HELD, REASON_DECOY, REASON_DENIED, REASON_PQC, REASON_SIZE, REASON_ERROR };
+enum { NO_REASON, REASON_RULE, REASON_HELD, REASON_DECOY, REASON_DENIED, REASON_PQC, REASON_SIZE, REASON_ERROR,
+       REASON_CREDENTIAL };
 
 typedef struct {
     ngx_uint_t  is_file;
@@ -46,6 +51,9 @@ typedef struct {
     ngx_flag_t      fail_open;
     ngx_uint_t      pqc;
     ngx_array_t    *decoys;      /* ngx_str_t */
+    ngx_array_t    *decoy_files; /* ngx_keyval_t: path, file */
+    ngx_str_t       decoy_secret;
+    tf_decoys      *planted;
     tf_list        *allow;
     tf_list        *deny;
     tracker_conf_t *tracker;
@@ -66,6 +74,7 @@ typedef struct {
     ngx_rbtree_t       tree;
     ngx_rbtree_node_t  sentinel;
     ngx_queue_t        lru;
+    tf_fetch           fetches[FETCHES];   /* free if `file` is 0 */
 } tracker_sh_t;
 
 typedef struct {
@@ -83,6 +92,8 @@ typedef struct {
     tf_rules     *rules;         /* what this transaction was started with */
     ngx_uint_t    mode;
     ngx_uint_t    reason;
+    tf_fetch     *fetched_by;
+    ngx_uint_t    fetched_n;
     unsigned      request_done:1;
     unsigned      waiting_body:1;
     unsigned      body_read:1;
@@ -91,6 +102,10 @@ typedef struct {
     unsigned      holding:1;
     unsigned      verified:1;
     unsigned      decoy:1;
+    unsigned      sending:1;     /* a decoy file, if no rule objects */
+    unsigned      answered:1;    /* with one */
+    unsigned      credential:1;  /* a planted value was seen */
+    unsigned      lured:1;       /* perhaps sent by way of a link */
     unsigned      trusted:1;     /* on the allow list: never held */
     unsigned      client_held:1;
     unsigned      pqc_log:1;
@@ -104,6 +119,7 @@ static char *merge_conf(ngx_conf_t *cf, void *parent, void *child);
 static char *set_source(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
 static char *set_tracker(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
 static char *set_decoy(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
+static char *set_decoy_file(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
 static char *set_agents(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
 static char *set_list(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
 static char *set_zone(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
@@ -141,6 +157,11 @@ static ngx_command_t  commands[] = {
       NGX_HTTP_LOC_CONF_OFFSET, offsetof(loc_conf_t, pqc), pqc_modes },
     { ngx_string("tripfuse_decoy"), ANYWHERE|NGX_CONF_1MORE, set_decoy,
       NGX_HTTP_LOC_CONF_OFFSET, 0, NULL },
+    /* Not in a location: a planted value has to be noticed everywhere. */
+    { ngx_string("tripfuse_decoy_file"), NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_CONF_TAKE2, set_decoy_file,
+      NGX_HTTP_LOC_CONF_OFFSET, 0, NULL },
+    { ngx_string("tripfuse_decoy_secret"), NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_CONF_TAKE1, ngx_conf_set_str_slot,
+      NGX_HTTP_LOC_CONF_OFFSET, offsetof(loc_conf_t, decoy_secret), NULL },
     { ngx_string("tripfuse_allow"), ANYWHERE|NGX_CONF_1MORE, set_list,
       NGX_HTTP_LOC_CONF_OFFSET, offsetof(loc_conf_t, allow), NULL },
     { ngx_string("tripfuse_deny"), ANYWHERE|NGX_CONF_1MORE, set_list,
@@ -364,10 +385,10 @@ tracker_check(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
 }
 
 
-/* A decoy was touched: hold the client before it gets an answer, so that its
- * next request, perhaps in another worker, already meets the hold. */
+/* Hold the client before it gets an answer, so that its next request, perhaps
+ * in another worker, already meets the hold. */
 static void
-tracker_hold(ngx_http_request_t *r, loc_conf_t *conf)
+tracker_hold(ngx_http_request_t *r, loc_conf_t *conf, const char *why)
 {
     u_char            addr[16];
     client_t         *c;
@@ -389,9 +410,93 @@ tracker_hold(ngx_http_request_t *r, loc_conf_t *conf)
     ngx_shmtx_unlock(&pool->mutex);
 
     if (newly) {
-        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0, "tripfuse: client %s for %T s: decoy touched",
-                      conf->mode == MODE_ON ? "held" : "would be held", t->hold);
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0, "tripfuse: client %s for %T s: %s",
+                      conf->mode == MODE_ON ? "held" : "would be held", t->hold, why);
     }
+}
+
+
+/* Remember who downloaded a decoy file. When there is no room, the oldest entry
+ * goes: one of the same file if that has many, so that a file everybody asks
+ * for does not push out the others. */
+static void
+fetch_add(ngx_http_request_t *r, tracker_conf_t *t, uint64_t file)
+{
+    u_char            addr[16];
+    tf_fetch         *f, *oldest = NULL, *own = NULL;
+    ngx_uint_t        i, n = 0;
+    ngx_slab_pool_t  *pool;
+
+    if (t == NULL || t->zone == NULL || !full_addr(r, addr)) {
+        return;
+    }
+    f = ((tracker_sh_t *) t->zone->data)->fetches;
+    pool = (ngx_slab_pool_t *) t->zone->shm.addr;
+
+    ngx_shmtx_lock(&pool->mutex);
+    for (i = 0; i < FETCHES; i++) {
+        if (f[i].file == file) {
+            if (ngx_memcmp(f[i].addr, addr, 16) == 0) {
+                own = &f[i];
+                n = FETCHES_FILE;
+                break;
+            }
+            n++;
+            if (own == NULL || f[i].when < own->when) {
+                own = &f[i];
+            }
+        }
+        if (oldest == NULL || f[i].when < oldest->when) {
+            oldest = &f[i];     /* a free one has the time 0 */
+        }
+    }
+    f = (n >= FETCHES_FILE) ? own : oldest;
+    ngx_memcpy(f->addr, addr, 16);
+    f->file = file;
+    f->when = ngx_time();
+    ngx_shmtx_unlock(&pool->mutex);
+}
+
+
+/* Who downloaded one of these files, latest first. */
+static void
+fetch_find(ngx_http_request_t *r, tracker_conf_t *t, ctx_t *ctx, uint64_t *files, ngx_uint_t n)
+{
+    tf_fetch         *f, *next, *found;
+    ngx_uint_t        i, k, m = 0;
+    ngx_slab_pool_t  *pool;
+
+    if (t == NULL || t->zone == NULL) {
+        return;
+    }
+    found = ngx_palloc(r->pool, sizeof(tf_fetch) * (FETCHES_SENT + 1));
+    if (found == NULL) {
+        return;
+    }
+    f = ((tracker_sh_t *) t->zone->data)->fetches;
+    pool = (ngx_slab_pool_t *) t->zone->shm.addr;
+
+    ngx_shmtx_lock(&pool->mutex);
+    for (i = 0; i < FETCHES; i++) {
+        next = &f[i];
+        for (k = 0; k < n && files[k] != next->file; k++) { /* void */ }
+        if (k == n || next->file == 0) {
+            continue;
+        }
+        /* One place more than is sent takes what falls off the end. */
+        for (k = m; k > 0 && found[k - 1].when < next->when; k--) {
+            found[k] = found[k - 1];
+        }
+        found[k] = *next;
+        m = ngx_min(m + 1, FETCHES_SENT);
+    }
+    ngx_shmtx_unlock(&pool->mutex);
+
+    for (i = 0; i < m; i++) {
+        found[i].when = ngx_time() - found[i].when;
+    }
+    ctx->fetched_by = found;
+    ctx->fetched_n = m;
 }
 
 
@@ -412,8 +517,9 @@ tracker_update(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx, ngx_uint_t h
     tracker_conf_t   *t = conf->tracker;
     ngx_slab_pool_t  *pool;
 
-    /* A request refused because of a hold is not new evidence. */
-    if (t == NULL || t->zone == NULL || ctx->client_held || ctx->trusted || !client_addr(r, conf, addr)) {
+    /* A request refused because of a hold is not new evidence, and one that
+     * somebody else can have caused is none at all. */
+    if (t == NULL || t->zone == NULL || ctx->client_held || ctx->trusted || ctx->lured || !client_addr(r, conf, addr)) {
         return;
     }
     pool = (ngx_slab_pool_t *) t->zone->shm.addr;
@@ -471,7 +577,7 @@ init_zone(ngx_shm_zone_t *zone, void *old)
         zone->data = pool->data;
         return NGX_OK;
     }
-    sh = ngx_slab_alloc(pool, sizeof(tracker_sh_t));
+    sh = ngx_slab_calloc(pool, sizeof(tracker_sh_t));
     if (sh == NULL) {
         return NGX_ERROR;
     }
@@ -726,7 +832,8 @@ start(ngx_http_request_t *r, loc_conf_t *conf, ctx_t **out)
     ctx_t               *ctx;
     tf_str               s;
     ngx_int_t            n;
-    ngx_str_t            scheme, host;
+    ngx_str_t            scheme, host, uri = r->unparsed_uri;
+    tf_file              file;
     ngx_uint_t           i;
     ngx_list_part_t     *part;
     ngx_table_elt_t     *h;
@@ -744,6 +851,10 @@ start(ngx_http_request_t *r, loc_conf_t *conf, ctx_t **out)
         return NGX_ERROR;
     }
 
+    if (conf->planted) {
+        tf_tx_watch(ctx->tx, conf->planted);
+    }
+
     s.data = id;
     s.len = ngx_sprintf(id, "%xL-%xA", (uint64_t) ngx_current_msec, r->connection->number) - id;
     if (ngx_connection_local_sockaddr(r->connection, NULL, 0) != NGX_OK) {
@@ -751,7 +862,17 @@ start(ngx_http_request_t *r, loc_conf_t *conf, ctx_t **out)
     }
     tf_tx_connection(ctx->tx, str(r->connection->addr_text), (uint16_t) ngx_inet_get_port(r->connection->sockaddr),
                      (uint16_t) ngx_inet_get_port(r->connection->local_sockaddr), s);
-    tf_tx_request_line(ctx->tx, str(r->method_name), str(r->unparsed_uri), str(r->http_protocol),
+    if (conf->planted && conf->mode == MODE_ON && tf_decoys_find(conf->planted, str(r->uri), &file)) {
+        /* Rules against paths like /.env must not keep the decoy from being
+         * read. All others apply, as they do to a real file. */
+        uri.len = r->args.len ? r->args.len + 2 : 1;
+        uri.data = ngx_pnalloc(r->pool, uri.len);
+        if (uri.data == NULL) {
+            return NGX_ERROR;
+        }
+        ngx_sprintf(uri.data, r->args.len ? "/?%V" : "/", &r->args);
+    }
+    tf_tx_request_line(ctx->tx, str(r->method_name), str(uri), str(r->http_protocol),
                        str(r->request_line));
 
     part = &r->headers_in.headers.part;
@@ -803,13 +924,79 @@ start(ngx_http_request_t *r, loc_conf_t *conf, ctx_t **out)
 }
 
 
+/* A planted value came back: this client has read a decoy file, or somebody made
+ * it send the value. In the second case it must not be held. */
+static ngx_int_t
+check_planted(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
+{
+    int       n, deliberate = 0;
+    uint64_t  files[8];
+
+    n = (conf->planted && !ctx->credential) ? tf_tx_planted(ctx->tx, files, 8, &deliberate) : 0;
+    if (n <= 0) {
+        return NGX_DECLINED;
+    }
+    ctx->credential = 1;
+    ctx->lured = !deliberate;
+    ctx->reason = REASON_CREDENTIAL;
+    fetch_find(r, conf->tracker, ctx, files, n);
+    set_number(ctx->tx, "decoy_credential", 1);
+    ngx_log_error(NGX_LOG_WARN, r->connection->log, 0, "tripfuse: credential from a decoy file used%s",
+                  deliberate ? "" : ", perhaps by way of a link");
+    if (deliberate && !ctx->trusted) {
+        tracker_hold(r, conf, "credential from a decoy file used");
+    }
+    if (conf->mode != MODE_ON) {
+        return NGX_DECLINED;
+    }
+    ctx->blocked = 1;
+    return NGX_HTTP_FORBIDDEN;
+}
+
+
+/* Answers like the static file module of nginx. */
+static ngx_int_t
+serve_decoy(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
+{
+    tf_file                   f;
+    ngx_http_complex_value_t  cv;
+
+    if (!tf_decoys_find(conf->planted, str(r->uri), &f)) {
+        return NGX_DECLINED;
+    }
+    if (!(r->method & (NGX_HTTP_GET|NGX_HTTP_HEAD))) {
+        ctx->blocked = 1;
+        return NGX_HTTP_NOT_ALLOWED;
+    }
+    ctx->answered = 1;
+    if (r->method == NGX_HTTP_GET && tf_tx_from_elsewhere(ctx->tx) == 0) {
+        fetch_add(r, conf->tracker, f.id);
+    }
+    ngx_log_error(NGX_LOG_WARN, r->connection->log, 0, "tripfuse: decoy file sent");
+
+    ngx_memzero(&cv, sizeof(cv));
+    cv.value.data = (u_char *) f.body.data;
+    cv.value.len = f.body.len;
+    r->headers_out.status = NGX_HTTP_OK;
+    r->headers_out.content_length_n = f.body.len;
+    r->headers_out.last_modified_time = (time_t) f.modified;
+    if (ngx_http_set_etag(r) != NGX_OK) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+    r->allow_ranges = 1;
+    return ngx_http_send_response(r, NGX_HTTP_OK, NULL, &cv);
+}
+
+
 /* Holds and decoys belong to the location. After an internal redirect they are
  * looked at again, even if the rules are the same. */
 static ngx_int_t
 check_client(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
 {
+    tf_file      file;
+    ngx_int_t    rc;
     ngx_str_t   *d;
-    ngx_uint_t   i;
+    ngx_uint_t   i, planted;
 
     ctx->conf = conf;
     if (conf->tracker && (ctx->counted == NULL || ctx->counted->mode != MODE_ON || conf->mode == MODE_ON)) {
@@ -824,6 +1011,16 @@ check_client(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
 
     tracker_check(r, conf, ctx);
 
+    /* Also from a client that is held already: it is news who it got it from. */
+    rc = check_planted(r, conf, ctx);
+    if (rc != NGX_DECLINED) {
+        return rc;
+    }
+
+    planted = (conf->planted && tf_decoys_find(conf->planted, str(r->uri), &file));
+    ctx->decoy = planted;
+    ctx->sending = 0;
+
     if (conf->decoys) {
         d = conf->decoys->elts;
         for (i = 0; i < conf->decoys->nelts; i++) {
@@ -835,11 +1032,17 @@ check_client(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
     }
     set_number(ctx->tx, "decoy", ctx->decoy);
 
-    if (ctx->client_held || ctx->decoy) {
+    if ((ctx->client_held || ctx->decoy) && !ctx->credential) {
         ctx->reason = ctx->client_held ? REASON_HELD : REASON_DECOY;
     }
+    if (planted && !ctx->client_held) {
+        /* Not held: that would tell the client what the file is for. In
+         * detection mode the application answers. */
+        ctx->sending = (conf->mode == MODE_ON);
+        return NGX_DECLINED;
+    }
     if (ctx->decoy && !ctx->client_held && !ctx->trusted) {
-        tracker_hold(r, conf);
+        tracker_hold(r, conf, "decoy touched");
     }
     if (conf->mode == MODE_ON && (ctx->client_held || ctx->decoy)) {
         ctx->blocked = 1;
@@ -1023,7 +1226,7 @@ inspect(ngx_http_request_t *r)
     }
 
     if (ctx->request_done) {
-        return NGX_DECLINED;
+        return ctx->sending ? serve_decoy(r, conf, ctx) : NGX_DECLINED;
     }
 
     limit = tf_rules_body_limit(conf->rules, &partial);
@@ -1071,7 +1274,11 @@ inspect(ngx_http_request_t *r)
     if (copy) {
         ngx_pfree(r->pool, copy);
     }
-    return run_phase(r, conf, ctx, 2);
+    rc = check_planted(r, conf, ctx);
+    if (rc == NGX_DECLINED) {
+        rc = run_phase(r, conf, ctx, 2);
+    }
+    return (rc == NGX_DECLINED && ctx->sending) ? serve_decoy(r, conf, ctx) : rc;
 }
 
 
@@ -1147,7 +1354,7 @@ header_filter(ngx_http_request_t *r)
         r->headers_out.location = h;
         ctx->redirect.len = 0;
     }
-    if (ctx == NULL || ctx->tx == NULL || ctx->blocked || ctx->headers_seen || conf->rules == NULL) {
+    if (ctx == NULL || ctx->tx == NULL || ctx->blocked || ctx->answered || ctx->headers_seen || conf->rules == NULL) {
         return next_header_filter(r);
     }
     ctx->headers_seen = 1;
@@ -1351,9 +1558,10 @@ enum { VAR_ACTION, VAR_RULE, VAR_SCORE, VAR_AGENT, VAR_PQC, VAR_LOG, VAR_EVENT }
 static ngx_str_t
 action(ctx_t *ctx)
 {
-    static ngx_str_t  blocked = ngx_string("blocked"), detected = ngx_string("detected"), passed = ngx_string("passed");
+    static ngx_str_t  blocked = ngx_string("blocked"), detected = ngx_string("detected"), passed = ngx_string("passed"),
+                      answered = ngx_string("answered");
 
-    return ctx->blocked ? blocked : (ctx->reason || matched_rule(ctx) || ctx->earlier) ? detected : passed;
+    return ctx->blocked ? blocked : ctx->answered ? answered : (ctx->reason || matched_rule(ctx) || ctx->earlier) ? detected : passed;
 }
 
 
@@ -1376,7 +1584,8 @@ event(ngx_http_request_t *r, ctx_t *ctx, ngx_str_t *out)
     ngx_uint_t         i, reason = ctx->reason;
     static ngx_str_t   reasons[] = {
         ngx_null_string, ngx_string("rule"), ngx_string("held"), ngx_string("decoy"), ngx_string("denied"),
-        ngx_string("key_exchange"), ngx_string("size"), ngx_string("error")
+        ngx_string("key_exchange"), ngx_string("size"), ngx_string("error"),
+        ngx_string("decoy_credential")
     };
 
     if (reason == NO_REASON && (matched_rule(ctx) || ctx->earlier)) {
@@ -1397,6 +1606,8 @@ event(ngx_http_request_t *r, ctx_t *ctx, ngx_str_t *out)
     e.agent = str(agent(ctx));
     e.status = (int) (r->err_status ? r->err_status : r->headers_out.status);
     e.post_quantum = (int) ctx->pqc - 1;
+    e.fetched_by = ctx->fetched_by;
+    e.fetched_n = ctx->fetched_n;
 
     n = tf_tx_event(ctx->tx, &e, buf, sizeof(buf));
     out->data = ngx_pnalloc(r->pool, n);
@@ -1536,6 +1747,50 @@ rules_cleanup(void *data)
 }
 
 
+static void
+decoys_cleanup(void *data)
+{
+    tf_decoys_free(data);
+}
+
+
+/* Once all directives are known: the secret may stand after the files. */
+static char *
+plant(ngx_conf_t *cf, loc_conf_t *c)
+{
+    char                 err[1024];
+    ngx_uint_t           i;
+    ngx_keyval_t        *f;
+    ngx_pool_cleanup_t  *cln;
+
+    if (c->planted || c->decoy_files == NULL) {
+        return NGX_CONF_OK;
+    }
+    if (c->decoy_secret.len == 0) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0, "tripfuse_decoy_file needs tripfuse_decoy_secret");
+        return NGX_CONF_ERROR;
+    }
+    cln = ngx_pool_cleanup_add(cf->pool, 0);
+    if (cln == NULL || ngx_conf_full_name(cf->cycle, &c->decoy_secret, 1) != NGX_OK) {
+        return NGX_CONF_ERROR;
+    }
+    c->planted = tf_decoys_new((char *) c->decoy_secret.data, err, sizeof(err));
+    cln->handler = decoys_cleanup;
+    cln->data = c->planted;
+    f = c->decoy_files->elts;
+    for (i = 0; i < c->decoy_files->nelts && c->planted; i++) {
+        if (tf_decoys_add(c->planted, (char *) f[i].key.data, (char *) f[i].value.data, err, sizeof(err)) != TF_OK) {
+            break;
+        }
+    }
+    if (c->planted == NULL || i < c->decoy_files->nelts) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0, "tripfuse: %s", err);
+        return NGX_CONF_ERROR;
+    }
+    return NGX_CONF_OK;
+}
+
+
 static char *
 compile(ngx_conf_t *cf, loc_conf_t *c)
 {
@@ -1589,8 +1844,10 @@ merge_conf(ngx_conf_t *cf, void *parent, void *child)
     source_t     *s;
     loc_conf_t   *prev = parent;
     loc_conf_t   *conf = child;
-    ngx_uint_t    own_agents = conf->agents.len;
+    ngx_uint_t    i, own_agents = conf->agents.len;
     ngx_array_t  *all;
+    ngx_str_t    *d;
+    tf_file       file;
 
     ngx_conf_merge_uint_value(conf->mode, prev->mode, MODE_OFF);
     ngx_conf_merge_uint_value(conf->pqc, prev->pqc, PQC_OFF);
@@ -1600,6 +1857,29 @@ merge_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_conf_merge_ptr_value(conf->allow, prev->allow, NULL);
     ngx_conf_merge_ptr_value(conf->deny, prev->deny, NULL);
     ngx_conf_merge_str_value(conf->agents, prev->agents, "");
+
+    if (conf->decoy_files == NULL && conf->decoy_secret.data == NULL) {
+        if (plant(cf, prev) != NGX_CONF_OK) {
+            return NGX_CONF_ERROR;
+        }
+        conf->planted = prev->planted;
+    }
+    if (conf->decoy_files == NULL) {
+        conf->decoy_files = prev->decoy_files;
+    }
+    ngx_conf_merge_str_value(conf->decoy_secret, prev->decoy_secret, "");
+    if (plant(cf, conf) != NGX_CONF_OK) {
+        return NGX_CONF_ERROR;
+    }
+    if (conf->decoys && conf->planted) {
+        d = conf->decoys->elts;
+        for (i = 0; i < conf->decoys->nelts; i++) {
+            if (tf_decoys_find(conf->planted, str(d[i]), &file)) {
+                ngx_conf_log_error(NGX_LOG_EMERG, cf, 0, "\"%V\" is in tripfuse_decoy and tripfuse_decoy_file", &d[i]);
+                return NGX_CONF_ERROR;
+            }
+        }
+    }
 
     if (conf->sources == NULL && !own_agents) {
         /* Same rules as the enclosing block: share the compiled set. */
@@ -1751,6 +2031,32 @@ set_decoy(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         *d = value[i];
     }
     return NGX_CONF_OK;
+}
+
+
+static char *
+set_decoy_file(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_str_t     *value = cf->args->elts;
+    loc_conf_t    *c = conf;
+    ngx_keyval_t  *f;
+
+    if (value[1].len < 2 || value[1].data[0] != '/') {
+        return "needs a path that starts with /";
+    }
+    if (c->decoy_files == NULL) {
+        c->decoy_files = ngx_array_create(cf->pool, 4, sizeof(ngx_keyval_t));
+        if (c->decoy_files == NULL) {
+            return NGX_CONF_ERROR;
+        }
+    }
+    f = ngx_array_push(c->decoy_files);
+    if (f == NULL) {
+        return NGX_CONF_ERROR;
+    }
+    f->key = value[1];
+    f->value = value[2];
+    return ngx_conf_full_name(cf->cycle, &f->value, 1) == NGX_OK ? NGX_CONF_OK : NGX_CONF_ERROR;
 }
 
 
