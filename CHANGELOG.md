@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.2
+
+- `scoring.window` below one second crashed the engine on a repeated event. It is now a config error.
+- With events arriving out of order, a harmless action in the same second could hide a complete attack sequence.
+
 ## 0.1.1
 
 Fixes from a review of 0.1.0. Each has a regression test.

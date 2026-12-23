@@ -66,10 +66,13 @@ class Scorer:
         if near[-1][0] <= ev.time or best.total < self.cfg.alert_at:
             return best
         # A late event can complete a sequence whose end was already seen. Try the
-        # windows that contain it, one per second, until one reaches the bound.
+        # windows that contain it until one reaches the bound. A window that can grow
+        # to the right without losing anything on the left is covered by the larger one.
         bound, best = self._rank(best), None
-        ends = {int(r[0]): r[0] for r in near if r[0] > ev.time}
-        for end in (ev.time, *ends.values()):
+        later = sorted({ev.time} | {r[0] for r in near if r[0] > ev.time})
+        starts = [bisect_left(near, (end - window,)) for end in later]
+        ends = [end for i, end in enumerate(later) if i + 1 == len(later) or starts[i + 1] > starts[i]]
+        for end in ends:
             first = bisect_left(near, (end - window,))
             last = bisect_right(near, (end, 99))
             score = self._score(kind, name, near[first:last])

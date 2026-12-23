@@ -110,8 +110,8 @@ def from_dict(raw: dict) -> Config:
         raise ConfigError("need 0 < scoring.alert_at <= scoring.contain_at <= 100")
     if cfg.scoring.contain_at <= 50:
         raise ConfigError("scoring.contain_at must exceed 50, so one behavioural signal cannot contain alone")
-    if cfg.scoring.window <= 0 or cfg.scoring.burst_actions < 2:
-        raise ConfigError("scoring.window must be positive and burst_actions at least 2")
+    if cfg.scoring.window < 1 or cfg.scoring.burst_actions < 2:
+        raise ConfigError("scoring.window must be at least 1 second and burst_actions at least 2")
     if not 0 < cfg.lease.ttl <= cfg.lease.max_ttl:
         raise ConfigError("need 0 < lease.ttl <= lease.max_ttl")
     if not cfg.actor_steps or not cfg.host_steps:

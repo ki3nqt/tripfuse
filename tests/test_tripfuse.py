@@ -405,10 +405,10 @@ class ReviewFindings(Base):
     def test_arrival_order_does_not_change_the_outcome(self):
         """Compare with scoring every window of the complete history by brute force."""
         rng = random.Random(7)
-        for _ in range(150):
+        for _ in range(1500):
             cfg, events = Scoring(window=30, burst=5), []
             for _ in range(rng.randrange(4, 30)):
-                events.append(Event(T0 + rng.randrange(80), "a", "h", f"x{rng.randrange(5)}",
+                events.append(Event(T0 + rng.randrange(320) / 4, "a", "h", f"x{rng.randrange(5)}",
                                     rng.choice((None, *TACTICS[:7])), "decoy", rng.random() < 0.03))
             scorer = Scorer(cfg)
             best = max((scorer.add(ev)[0] for ev in rng.sample(events, len(events))), key=scorer._rank)
@@ -420,6 +420,23 @@ class ReviewFindings(Base):
                 self.assertEqual((best.total, best.pool), (truth.total, truth.pool))
             else:
                 self.assertLess(best.total, cfg.alert_at)
+
+    def test_window_shorter_than_the_repeat_interval_is_rejected(self):
+        with self.assertRaises(ConfigError):
+            from_dict({"scoring": {"window": 0.5}})
+        scorer = Scorer(Scoring(window=1))
+        for at in (100.0, 100.999, 100.5, 101.0):
+            scorer.add(Event(at, "a", "h", "same"))
+
+    def test_a_harmless_action_in_the_same_second_cannot_hide_a_sequence(self):
+        for noise in (False, True):
+            scorer = Scorer(Scoring())
+            for at, action, tactic in ((0.3, "a1", "reconnaissance"), (49, "a2", None), (49.5, "a3", None),
+                                       (50.5, "a4", None), (120.2, "a5", "execution")):
+                scorer.add(Event(at, "eve", "h", action, tactic))
+            if noise:
+                scorer.add(Event(120.8, "eve", "h", "noop"))
+            self.assertEqual(scorer.add(Event(50, "eve", "h", "a6", "initial-access"))[0].total, 70)
 
     def test_shuffled_log_of_a_busy_subject_stays_fast(self):
         rng, scorer = random.Random(1), Scorer(Scoring())
