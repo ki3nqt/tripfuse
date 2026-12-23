@@ -174,7 +174,8 @@ pub fn boundary(content_type: &[u8]) -> Result<Vec<u8>, &'static str> {
     // PHP takes the first `boundary` anywhere in the header. Blanks around `=`,
     // and commas or blanks outside quotes, end the value for some parsers.
     let at = find(&content_type.to_ascii_lowercase(), b"boundary").unwrap_or(0);
-    if !trim_blank(&content_type[..at]).ends_with(b";") {
+    let in_quotes = content_type[..at].iter().filter(|b| **b == b'"').count() % 2 == 1;
+    if in_quotes || !trim_blank(&content_type[..at]).ends_with(b";") {
         return Err("multipart: ambiguous boundary");
     }
     let rest = &content_type[at + 8..];
@@ -201,8 +202,10 @@ pub fn media_type(content_type: &[u8]) -> &[u8] {
 
 /// The charset parameter of a Content-Type, if there is one.
 pub fn charset(content_type: &[u8]) -> Result<Option<Vec<u8>>, &'static str> {
-    // PHP ends the media type at a blank or comma, others do not.
-    if media_type(content_type).iter().any(|b| b" \t,".contains(b)) {
+    // PHP ends the media type at a blank or comma, others do not. Some strip
+    // control characters.
+    let media = media_type(content_type);
+    if media.is_empty() || !media.iter().all(|b| is_token(*b) || *b == b'/') {
         return Err("ambiguous Content-Type");
     }
     let p = params(content_type).filter(|p| !p.doubtful).ok_or("bad Content-Type")?;
@@ -844,7 +847,7 @@ mod tests {
         for content in [format!("z\r--x{field}"), format!("z\r\n--xzz{field}"), format!("z--x{field}"), format!("z\r\n--x\x0b{field}"), format!("z\n--x\n{}", &field[2..])] {
             assert!(noticed(&(part(file, &content) + "--x--\r\n"), CT), "{content:?}");
         }
-        for h in ["Content-Transfer-Encoding: base64", "Content-Type: multipart/mixed; boundary=y", "Content-Type: text/plain; charset=utf-7", "A: --x", "Content-Type : a/b"] {
+        for h in ["Content-Transfer-Encoding: base64", "Content-Type: multipart/mixed; boundary=y", "Content-Type: text/plain; charset=utf-7", "Content-Type: \x0bmultipart/mixed; boundary=y", "A: --x", "Content-Type : a/b"] {
             assert!(noticed(&(part(&format!("{file}\r\n{h}"), "PAYLOAD!") + "--x--\r\n"), CT), "{h}");
         }
     }
@@ -861,7 +864,7 @@ mod tests {
         for p in [
             "boundary= \"abc\"", "boundary =abc", "boundary=a,b", "boundary=a b", "boundary=\"a\\\\b\"", "boundary=\"abc\"d", "boundary=\"abc ",
             "boundary=\"abc \"", "boundary=", "boundary=a; boundary=b", "boundary=a; boundary*=utf-8''b", "xboundary=a; boundary=b",
-            "a=\"boundary=b\"; boundary=c", "a=\"boundary=xZ\"; boundary=x", "a=\"; boundary=xZ\"; boundary=x",
+            "a=\"boundary=b\"; boundary=c", "a=\"boundary=xZ\"; boundary=x", "a=\"; boundary=xZ\"; boundary=x", "a=\"; boundary=x y\"; boundary=x",
             "boundary=x'y; filename=a; filename*=utf-8''a", "; boundary=a", "a; boundary=b",
         ] {
             assert!(boundary(format!("multipart/form-data; {p}").as_bytes()).is_err(), "{p}");

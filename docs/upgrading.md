@@ -22,7 +22,7 @@ These used to load and then did something else than they say. Each error names t
 With `rules/recommended.conf`, these get 400 because applications read them in different ways:
 
 - multipart bodies with an unusual boundary, bare CR in part headers, the boundary inside a part, `filename*=` alone, a backslash in a quoted value, or `Content-Transfer-Encoding` other than `7bit`, `8bit` or `binary`;
-- more than one `Content-Type` header on a request with a body, or a character set that is not a superset of ASCII;
+- a request of any type with a body and more than one `Content-Type` header, a malformed one, or a character set that is not a superset of ASCII;
 - JSON numbers outside RFC 8259, such as `01` or `-inf`;
 - JSON in which long names repeat so often that they outgrow the body many times over.
 

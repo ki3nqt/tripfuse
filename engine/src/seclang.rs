@@ -466,7 +466,9 @@ fn parse_targets(s: &str) -> Result<Vec<Target>, Error> {
     let (mut out, mut cur, mut in_re, mut prev, mut escaped) = (Vec::new(), String::new(), false, ' ', false);
     let mut closed = false;
     for c in s.chars() {
-        if std::mem::replace(&mut closed, false) && !matches!(c, '\'' | '|' | ',' | ' ') {
+        // After the closing slash: one quote, blanks, then the next target.
+        closed &= !matches!(c, '|' | ',');
+        if closed && !c.is_ascii_whitespace() && !(c == '\'' && prev == '/') {
             return Err(format!("text after the /regex/ in {s}"));
         }
         let literal = std::mem::replace(&mut escaped, false);
@@ -1071,6 +1073,8 @@ mod tests {
             "SecRequestBodyLimitAction Rejcet",
             r#"SecRule ARGS:/a\/|ARGS:/b/ "@streq 1" "id:1,phase:2,deny""#,
             r#"SecRule ARGS:/a/junk/ "@streq 1" "id:1,phase:2,deny""#,
+            r#"SecRule "ARGS:/a/ ARGS:/b/" "@streq 1" "id:1,phase:2,deny""#,
+            r#"SecRule ARGS:'/a/'junk/ "@streq 1" "id:1,phase:2,deny""#,
             "SecResponseBodyLimitAction Partial",
             "SecArgumentSeparator ab",
             "SecCookieFormat 1",
@@ -1127,6 +1131,8 @@ mod tests {
         assert_eq!(stopped_by(rules, "/", "application/x-www-form-urlencoded", "a=1"), 0);
         assert_eq!(stopped_by(rules, "/", "application/x-www-form-urlencoded", &long), 1);
         assert_eq!(stopped_by(rules, "/", "text/plain", &long), 1);
+        let start = "SecRequestBodyNoFilesLimit 200\nSecRule ARGS:a \"@streq 1\" \"id:2,phase:2,deny\"";
+        assert_eq!(stopped_by(start, "/", "application/x-www-form-urlencoded", &format!("a=1&{long}")), 2);
         assert_eq!(stopped_by(rules, "/", multi, &part("; filename=\"f\"")), 0);
         assert_eq!(stopped_by(rules, "/", multi, &part("")), 1);
         assert_eq!(stopped_by(rules, "/", multi, &part("; filename=\"\"")), 1);

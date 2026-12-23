@@ -106,11 +106,13 @@ CheckRule "$XSS >= 8" BLOCK;
 ## Known limits
 
 - **Rules only find what they describe.** Inspecting requests reduces risk; it does not repair an application.
-- **CPU.** Inspection happens in the nginx worker. A request with a large body takes milliseconds during which that worker does nothing else, so keep `SecRequestBodyLimit` low.
+- **CPU.** Inspection happens in the nginx worker. An ordinary request takes milliseconds, but 100 kB of hostile text can take 0.3 s, during which that worker does nothing else. A few of those per second are enough to slow everyone down. Set `SecRequestBodyNoFilesLimit` as low as your forms and APIs allow, for example `32768`, and use `limit_req`.
 - **Shared addresses.** Behaviour is counted per IPv4 address or IPv6 /64. People behind one address are held together.
 - **Many addresses.** An attacker who spreads requests thinly stays below the behaviour limits. Rules and decoys still work.
 - **Detection mode keeps its own books.** Behaviour seen in `detect` locations never holds a client in `on` locations. A client that uses both takes two entries in the tracker zone.
 - **Bodies without a length.** A body that announces more than `SecRequestBodyLimit` is refused before it is read. A chunked one is read first, so set `client_max_body_size` as well.
+- **Large uploads.** A body is inspected in memory, so a location that accepts 200 MB needs more than 200 MB for each upload. Set `SecRequestBodyNoFilesLimit` there, or a body that is not a form keeps the worker busy for seconds. For very large files, use a location with `SecRequestBodyAccess Off`.
+- **Slow clients** are up to nginx. While a body arrives, the engine adds about 40 kB per connection. `client_body_timeout` does not stop a client that sends a byte now and then; use `limit_conn`. With response inspection on, a client that does not read its response holds up to twice `SecResponseBodyLimit`.
 - **Subrequests** (`auth_request`, `mirror`, SSI) are not inspected on their own; nginx skips the access phase for them.
 - **Agent signatures** can be replayed until they expire, only Ed25519 is supported, and Ed25519 is not post-quantum. The IETF draft may still change.
 - **Post-quantum policy** needs TLS to end in this nginx.

@@ -556,9 +556,10 @@ body_ready(ngx_http_request_t *r)
 {
     ctx_t  *ctx = ngx_http_get_module_ctx(r, ngx_http_tripfuse_module);
 
-    r->main->count--;
     ctx->body_read = 1;
-    if (ctx->waiting_body) {
+    if (!ctx->waiting_body) {
+        r->main->count--;
+    } else {
         ctx->waiting_body = 0;
         r->write_event_handler = ngx_http_core_run_phases;
         ngx_http_core_run_phases(r);
@@ -775,8 +776,9 @@ check_client(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
     ngx_uint_t   i;
 
     ctx->conf = conf;
-    if (conf->tracker) {
-        /* An error page without a tracker does not make a probe disappear. */
+    if (conf->tracker && (ctx->counted == NULL || ctx->counted->mode != MODE_ON || conf->mode == MODE_ON)) {
+        /* An error page without a tracker, or in detection mode, does not make
+         * a probe disappear. */
         ctx->counted = conf;
     }
     ctx->pqc_log |= (conf->pqc == PQC_LOG);
@@ -851,8 +853,9 @@ inspect(ngx_http_request_t *r)
 {
     int                        overflow, partial;
     u_char                    *copy = NULL;
-    ngx_uint_t                 fresh = 0, pqc_log = 0;
+    ngx_uint_t                 fresh = 0, pqc_log = 0, verified = 0;
     loc_conf_t                *counted = NULL;
+    ngx_str_t                  agent = ngx_null_string;
     ctx_t                     *ctx;
     size_t                     limit;
     tf_str                     body;
@@ -892,6 +895,8 @@ inspect(ngx_http_request_t *r)
         }
         counted = ctx->counted;
         pqc_log = ctx->pqc_log;
+        verified = ctx->verified;
+        agent = ctx->agent;
         write_log(r, ctx);
         ctx_cleanup(ctx);
         ctx = NULL;
@@ -904,6 +909,10 @@ inspect(ngx_http_request_t *r)
         ctx->earlier = earlier;
         ctx->counted = counted;
         ctx->pqc_log = pqc_log;
+        if (verified && !ctx->verified) {
+            ctx->verified = 1;
+            ctx->agent = agent;
+        }
         fresh = 1;
     }
 
@@ -952,6 +961,10 @@ inspect(ngx_http_request_t *r)
             return rc;
         }
         if (!ctx->body_read) {
+            /* The access phase does not drop the reference that reading took,
+             * as it would for a content handler. Kept, it would leave the
+             * connection open for good if nginx refuses the rest of the body. */
+            r->main->count--;
             ctx->waiting_body = 1;
             return NGX_DONE;
         }

@@ -300,7 +300,7 @@ impl Tx {
     }
 
     /// `overflow`: the body was longer than the limit and `data` is only its start.
-    pub fn request_body(&mut self, data: &[u8], overflow: bool) {
+    pub fn request_body(&mut self, mut data: &[u8], overflow: bool) {
         let proc = self.body_processor();
         self.set(Var::BodyLength, data.len().to_string().as_bytes());
         self.set(Var::InboundOverflow, if overflow { b"1" } else { b"0" });
@@ -313,9 +313,8 @@ impl Tx {
         const NO_FILES: &str = "body without files is over SecRequestBodyNoFilesLimit";
         if proc != Some(Processor::Multipart) && data.len() > no_files {
             self.set(Var::InboundOverflow, b"1");
-            self.set(Var::Body, data);
             self.body_error(NO_FILES);
-            return;
+            data = &data[..no_files]; // rules still see the start of it
         }
         // Which one the application goes by is anyone's guess.
         if self.content_types > 1 {
@@ -1073,7 +1072,7 @@ SecRule TX:s "@eq 10" "id:2,phase:2,pass,log""#;
         assert!(!failed(&[("Content-Type", "application/x-www-form-urlencoded; charset=\"UTF-8\"")]));
         assert!(failed(&[("Content-Type", form), ("Content-Type", "text/plain")]));
         for t in ["application/json; charset*=utf-8''utf-7", "text/plain; charset=utf-7", "application/x-www-form-urlencoded, multipart/form-data; boundary=x",
-            "application/x-www-form-urlencoded x"] {
+            "application/x-www-form-urlencoded x", "application/x-www-form-urlencoded\x0b", "\x0cmultipart/form-data; boundary=x", "; charset=utf-8"] {
             assert!(failed(&[("Content-Type", t)]), "{t}");
         }
         for t in ["text/plain", "application/grpc+proto", "application/x-amz-json-1.1", "application/ld+json; profile=\"http://a.example/b\"",

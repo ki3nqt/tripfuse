@@ -256,6 +256,27 @@ class Requests(Base):
                         self.assertIn(want, s.recv(4096).split(b"\r\n")[0])
         self.assertEqual(self.curl("/"), "200")
 
+    def test_no_connection_is_left_behind(self):
+        """nginx refuses the rest of a body that the module is waiting for."""
+        self.start(rules=BASE.replace("100000", "90000000"), server="client_max_body_size 1000;", workers=1)
+        worker = subprocess.run(["pgrep", "-P", str(self.nginx.pid)], capture_output=True, text=True).stdout.split()[0]
+        count = lambda: sum(os.readlink(f).startswith("socket:") for f in Path(f"/proc/{worker}/fd").iterdir())
+        self.assertEqual(self.curl("/"), "200")
+        time.sleep(0.2)
+        before = count()
+        head = b"POST / HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n3\r\na=1\r\n"
+        for rest in (b"zz\r\n", b"7d0\r\n" + b"a" * 2000 + b"\r\n0\r\n\r\n", b""):
+            for _ in range(5):
+                with socket.create_connection(("127.0.0.1", self.port)) as s:
+                    s.sendall(head)
+                    time.sleep(0.05)
+                    s.sendall(rest)
+                    if rest:
+                        s.settimeout(5)
+                        self.assertIn(s.recv(4096).split()[1], (b"400", b"413"))
+        time.sleep(0.5)
+        self.assertLessEqual(count(), before)
+
     def test_keepalive_mixes_blocked_and_passed(self):
         self.start()
         u = f"http://127.0.0.1:{self.port}"
@@ -508,6 +529,17 @@ SecRule TX:agent_id "@streq https://agent.test" "id:41,phase:1,pass,nolog,setvar
             self.assertIn(self.curl(f"/missing{i}", *good), ("404",))
         self.assertEqual(self.curl("/", *good), "200")
 
+    def test_verified_agent_stays_verified_on_an_error_page(self):
+        """The error page has rules without agents, so it starts anew."""
+        (self.dir / "html").mkdir()
+        (self.dir / "html/e.html").write_text("none")
+        self.start(http="tripfuse_tracker_zone t:1m;", location=self.TRACK + "proxy_intercept_errors on;",
+                   server="error_page 404 /e.html; location = /e.html { tripfuse on; tripfuse_rules_file rules.conf; root html; }")
+        good = self.signed()
+        for i in range(40):
+            self.assertEqual(self.curl(f"/missing{i}", *good), "404")
+        self.assertEqual(self.curl("/", *good), "200")
+
     def test_detect_mode_only_reports(self):
         self.start(http="tripfuse_tracker_zone t:1m;", location=self.TRACK.replace("tripfuse on", "tripfuse detect"))
         self.assertEqual(self.curl("/.env"), "200")
@@ -534,11 +566,15 @@ SecRule TX:agent_id "@streq https://agent.test" "id:41,phase:1,pass,nolog,setvar
         self.assertEqual(last, "403")
 
     def test_error_page_with_an_engine_of_its_own_does_not_hide_a_probe(self):
-        for own in ("", "tripfuse detect;"):  # the same transaction, or a new one
+        # A file, because `return` ends the request before the engine runs.
+        (self.dir / "html").mkdir()
+        (self.dir / "html/e.html").write_text("none")
+        # The same transaction, a new one, and one that counts for the trial.
+        for own in ("", "tripfuse detect;", "tripfuse detect; tripfuse_tracker zone=t;"):
             with self.subTest(own):
                 self.start(http="tripfuse_tracker_zone t:1m; tripfuse on; tripfuse_rules_file rules.conf;",
                            location="tripfuse_tracker zone=t paths=20 errors=10 hits=3; proxy_intercept_errors on;",
-                           server=f"error_page 404 /e.html; location = /e.html {{ {own} return 200 'none'; }}")
+                           server=f"error_page 404 /e.html; location = /e.html {{ {own} root html; }}")
                 for i in range(25):
                     last = self.curl(f"/missing{i}")
                 self.assertEqual(last, "403")
