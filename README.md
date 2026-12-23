@@ -1,8 +1,8 @@
 # tripfuse
 
-**An open-source request inspection engine that runs inside nginx.** It finds and refuses attacks before they reach your application. It uses the rules you already know, OWASP CRS and NAXSI, and adds what they were not made for: telling legitimate AI agents from hostile ones, and keeping an eye on post-quantum TLS.
+**An open-source request inspection engine that runs inside nginx, aimed at enterprise sites with high traffic.** It finds and refuses attacks before they reach your application. It uses the rules you already know, OWASP CRS and NAXSI, and adds what they were not made for: telling legitimate AI agents from hostile ones, and keeping an eye on post-quantum TLS.
 
-> **Status: alpha, for testing only.** All official CRS tests pass, but only AI agents have reviewed the code so far, and it has never run in production. Use `tripfuse detect;`, which reports and never blocks. The [plan for 0.3](docs/plans/0.3.md) says what is missing.
+> **Status: alpha, for testing only.** All official CRS tests pass, but only AI agents have reviewed the code so far, and it has never run in production. Use `tripfuse detect;`, which reports and never blocks. The [plan for 0.3](docs/plans/0.3.md) and the [list of gaps](docs/prior-art.md#gaps) say what is missing.
 
 ## Why another engine
 
@@ -121,7 +121,7 @@ People and AI agents work on this together, so everything that matters is writte
 - **Start with** [AGENTS.md](AGENTS.md): layout, checks and rules for changes
 - **Pick work from** the [plan for 0.3](docs/plans/0.3.md) or the [roadmap](docs/roadmap.md)
 - **Find reasons in** the [decisions, discussions and reviews](docs/README.md)
-- **Related projects** are listed in [docs/prior-art.md](docs/prior-art.md)
+- **Related projects**, with strengths, weaknesses and our gaps: [docs/prior-art.md](docs/prior-art.md)
 
 Especially welcome: a review of the C module by someone who knows nginx modules, and body parsing cases where the engine and your framework disagree.
 
