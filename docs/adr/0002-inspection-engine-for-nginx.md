@@ -1,4 +1,4 @@
-# 2. Become a WAF engine for nginx
+# 2. Become a request inspection engine for nginx
 
 - Status: Accepted
 - Date: 2026-12-23
@@ -12,7 +12,7 @@ nginx users have two established engines. NAXSI was archived by its original aut
 
 ## Decision
 
-Build a WAF engine that runs inside nginx. Keep the ideas that made tripfuse different: decoys, several independent signals before acting on behaviour, and holds that expire by themselves.
+Build a request inspection engine that runs inside nginx. Keep the ideas that made tripfuse different: decoys, several independent signals before acting on behaviour, and holds that expire by themselves.
 
 The Python controller moves to `controller/` and keeps working. It may later consume the events of the module.
 

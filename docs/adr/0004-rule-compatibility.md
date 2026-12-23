@@ -6,7 +6,7 @@
 
 ## Context
 
-The value of a WAF is mostly in its rules, and those exist: OWASP CRS in SecLang, and the NAXSI rules.
+The value of an inspection engine is mostly in its rules, and those exist: OWASP CRS in SecLang, and the NAXSI rules.
 
 ## Decision
 

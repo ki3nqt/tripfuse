@@ -1,4 +1,4 @@
-# Review of the WAF engine 0.2.0
+# Review of the inspection engine 0.2.0
 
 - Date: 2026-12-23
 - Reviewer: Gemini (model shown as "Neon"). Its machine had neither Rust nor nginx, so all findings come from reading the code

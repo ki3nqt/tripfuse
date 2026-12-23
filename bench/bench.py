@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compares request rate and latency: no WAF, tripfuse, ModSecurity.
+"""Compares request rate and latency: no engine, tripfuse, ModSecurity.
 
     bench.py --nginx PREFIX --crs CRS_CHECKOUT
 
@@ -79,7 +79,7 @@ server {{ listen 127.0.0.1:18090; root {tmp}/html; error_page 405 =200 /f; {conf
         finally:
             n.terminate()
             n.wait()
-    print("| Request | no WAF | tripfuse | ModSecurity |\n|---|---|---|---|")
+    print("| Request | no engine | tripfuse | ModSecurity |\n|---|---|---|---|")
     for name, row in result.items():
         cell = lambda e: str(row[e]) if isinstance(row[e], int) else f"{row[e][0]:,}/s, {row[e][2]:.2f} ms"
         print(f"| {name} | {cell('none')} | {cell('tripfuse')} | {cell('ModSecurity')} |")

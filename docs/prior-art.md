@@ -2,7 +2,7 @@
 
 Looked at on 2026-12-23. Descriptions come from the projects' own pages unless a measurement is named. Check the state of a project before relying on this list.
 
-## WAF engines and rule sets
+## Inspection engines and rule sets
 
 | Project | What it is | What it means for us |
 |---|---|---|
@@ -13,16 +13,16 @@ Looked at on 2026-12-23. Descriptions come from the projects' own pages unless a
 | [zentinel-modsec](https://codeberg.org/zentinelproxy/zentinel-modsec) | SecLang engine in Rust, Apache-2.0 | Closest relative. Candidate for sharing work, see ADR 3 |
 | [waflz](https://github.com/Edgio/waflz) | C++ engine for many ModSecurity profiles side by side | Ideas for many tenants in one process |
 | [ngx_waf](https://github.com/ADD-SP/ngx_waf) | nginx module with lists, CC protection and libmodsecurity | Directive design |
-| [lua-resty-waf](https://github.com/p0pr0ck5/lua-resty-waf) | WAF in Lua for OpenResty | Historical |
+| [lua-resty-waf](https://github.com/p0pr0ck5/lua-resty-waf) | Rule engine in Lua for OpenResty | Historical |
 
 ## Complete products
 
 | Project | What it is | What it means for us |
 |---|---|---|
 | [BunkerWeb](https://github.com/bunkerity/bunkerweb) | Hardened nginx distribution with ModSecurity and CRS | Possible place to integrate the module |
-| [open-appsec](https://github.com/openappsec/openappsec) | Machine-learning WAF by Check Point with an nginx attachment | Different approach to unknown attacks |
-| [SafeLine](https://github.com/chaitin/SafeLine) | Reverse proxy WAF on nginx with semantic analysis, GPL-3.0 | Comparison for detection quality |
-| [CrowdSec](https://github.com/crowdsecurity/crowdsec) | Shared reputation and a WAF component | Source of block lists; its timed decisions resemble our holds |
+| [open-appsec](https://github.com/openappsec/openappsec) | Machine-learning protection by Check Point with an nginx attachment | Different approach to unknown attacks |
+| [SafeLine](https://github.com/chaitin/SafeLine) | Protective reverse proxy on nginx with semantic analysis, GPL-3.0 | Comparison for detection quality |
+| [CrowdSec](https://github.com/crowdsecurity/crowdsec) | Shared reputation and request inspection | Source of block lists; its timed decisions resemble our holds |
 
 ## Bots and agents
 
