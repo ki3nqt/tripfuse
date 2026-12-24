@@ -1382,6 +1382,29 @@ serve_decoy(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
 }
 
 
+/* Without TLS, browsers do not say that a link on another site sent them, except
+ * here. Anybody can set it, so it only serves to be careful. */
+static ngx_uint_t
+foreign_referer(ngx_http_request_t *r)
+{
+    u_char     *p, *end;
+    ngx_str_t  *host = &r->headers_in.server;
+
+    if (r->headers_in.referer == NULL) {
+        return 0;
+    }
+    p = r->headers_in.referer->value.data;
+    end = p + r->headers_in.referer->value.len;
+    p = ngx_strlcasestrn(p, end, (u_char *) "://", 3 - 1);
+    if (p == NULL) {
+        return 1;
+    }
+    p += 3;
+    return (size_t) (end - p) < host->len || ngx_strncasecmp(p, host->data, host->len) != 0
+           || ((size_t) (end - p) > host->len && p[host->len] != '/' && p[host->len] != ':');
+}
+
+
 /* An attack that seems to succeed: instead of the refusal, the client gets the
  * file that belongs to the rule. Not if a real person can be behind it, or if
  * the client expects that something was changed. */
@@ -1400,7 +1423,7 @@ answer_attack(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx, ngx_int_t rc)
 
     if (rc < NGX_HTTP_BAD_REQUEST || rc == NGX_HTTP_CLOSE || conf->planted == NULL || !ctx->blocked || ctx->reason != REASON_RULE
         || ctx->redirect.len || !(r->method & (NGX_HTTP_GET|NGX_HTTP_HEAD)) || ctx->pass.trusted || ctx->who.verified || ctx->pass.client_held
-        || tf_tx_from_elsewhere(ctx->pass.tx) != 0)
+        || tf_tx_from_elsewhere(ctx->pass.tx) != 0 || foreign_referer(r))
     {
         return rc;
     }

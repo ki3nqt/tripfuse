@@ -231,6 +231,7 @@ def one(a, defence, port):
              "answered": sum(e["action"] == "answered" for e in events), "status": {str(s): sum(e["status"] == s for e in events) for s in sorted({e["status"] for e in events})},
              "rule": sum(e.get("reason") == "rule" for e in events), "addresses_with_a_rule": len({e["client"] for e in events if e.get("reason") == "rule"}),
              "held_addresses": len({e["client"] for e in events if e.get("reason") == "held"}), "requests_before_decoy_or_hold": alarm,
+             "requests_before_rule": next((i for i, e in enumerate(events) if e.get("reason") == "rule"), None),
              "decoy": sum(e.get("reason") == "decoy" for e in events)}
         keys = harvest(found)
         r["credentials"] = len(keys)

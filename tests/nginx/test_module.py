@@ -1093,8 +1093,11 @@ class DecoyFiles(Base):
         self.as_client("192.0.2.10", "/", "-H", f"X-Api-Key: {key}")
         self.assertEqual([(f["client"], f["path"]) for f in self.events()[-1]["fetched_by"]], [("192.0.2.9", "rule 62")])
         # Everything else is refused as before.
-        for args in ((attack, "-d", "a=1"), ("/view?file=attack",), (attack, "-H", "Sec-Fetch-Site: cross-site"), (attack, "-H", "Origin: https://elsewhere.test")):
+        for args in ((attack, "-d", "a=1"), ("/view?file=attack",), (attack, "-H", "Sec-Fetch-Site: cross-site"), (attack, "-H", "Origin: https://elsewhere.test"),
+                     (attack, "-H", "Referer: https://elsewhere.test/"), (attack, "-H", "Host: x.test", "-H", "Referer: http://x.test.elsewhere.test/"), (attack, "-H", "Referer: 1")):
             self.assertEqual(self.as_client("192.0.2.3", *args), "403", args)
+        for own in ("http://x.test/a", "https://X.test:8443", "http://x.test"):
+            self.assertEqual(self.as_client("192.0.2.3", attack, "-H", "Host: x.test", "-H", "Referer: " + own), "200", own)
         self.assertEqual(self.as_client("192.0.2.50", attack, "-A", "HelpBot"), "403")
         self.assertEqual(self.as_client("192.0.2.60", attack), "403")
         self.assertEqual(self.as_client("192.0.2.4", "/rule%2060"), "200")
