@@ -18,6 +18,10 @@ If no useful set can be derived, the rule always runs.
 
 Some rules have no such strings, for example those that look for command names with quotes in between, and they ran for every value. For these, `prefilter.rs` derives up to eight sets of bytes. Every match has at least one byte of each set. One look at the value answers this for all rules together. The same is used for `@validateByteRange`, `@validateUtf8Encoding`, `@validateUrlEncoding` and `@detectXSS`.
 
+## Added on 2026-12-24
+
+The automaton is a DFA: one look-up for each byte. With all strings of CRS 4 it would take 89 MB. So the prefilter only looks for the first eight bytes of each string, which takes 8 MB. That is safe, because a value with the whole string also has its beginning; it can only make a rule run that need not. Four or six bytes are smaller still, but more rules ran and JSON was slower. Twelve bytes take 28 MB.
+
 ## Alternatives
 
 - A regex set per group of rules: large automata, and transformations split the rules into many groups.

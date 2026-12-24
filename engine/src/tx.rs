@@ -78,7 +78,9 @@ pub struct Tx {
     unions: Unions,
     /// The same for what a group of rules looks at.
     groups: Unions,
-    tx: HashMap<Vec<u8>, Vec<u8>>,
+    /// TX variables by number, see Names, and those that no rule mentions.
+    tx: Vec<Option<Bytes>>,
+    more_tx: HashMap<Vec<u8>, Bytes>,
     matched: Vec<Matched>,
     pub mode: Mode,
     pub hits: Vec<Hit>,
@@ -120,25 +122,32 @@ enum Seen {
 /// Rule bits by number, until something they were made from changes.
 #[derive(Default)]
 struct Unions {
-    /// Place in `bits` + 1, or 0 if not known.
+    /// Which set in `bits` + 1, or 0 if not known.
     at: Vec<u32>,
-    bits: Vec<Rc<[u64]>>,
+    /// One set after the other.
+    bits: Vec<u64>,
+    words: usize,
 }
 
 impl Unions {
-    fn clear(&mut self, size: usize) {
+    fn clear(&mut self, size: usize, words: usize) {
+        self.words = words;
         self.at.clear();
         self.at.resize(size, 0);
         self.bits.clear();
     }
-    fn get(&self, n: usize) -> Option<&Rc<[u64]>> {
-        self.bits.get((self.at[n] as usize).wrapping_sub(1))
+    fn get(&self, n: usize) -> Option<&[u64]> {
+        (self.at[n] as usize).checked_sub(1).map(|i| &self.bits[i * self.words..][..self.words])
     }
-    fn insert(&mut self, n: usize, bits: Vec<u64>) -> Rc<[u64]> {
-        let bits: Rc<[u64]> = bits.into();
-        self.bits.push(bits.clone());
-        self.at[n] = self.bits.len() as u32;
-        bits
+    /// An empty set behind the others; the place where it begins.
+    fn begin(&mut self) -> usize {
+        let start = self.bits.len();
+        self.bits.resize(start + self.words, 0);
+        start
+    }
+    /// The last set belongs to `n`.
+    fn keep(&mut self, n: usize) {
+        self.at[n] = (self.bits.len() / self.words) as u32;
     }
 }
 
@@ -204,12 +213,91 @@ fn place_of(var: Var, key: &[u8], val: &[u8]) -> u8 {
     }
 }
 
+/// The tables of a transaction. They are the same size for most requests, so
+/// the next one gets them, empty.
+#[derive(Default)]
+struct Tables {
+    vars: Vec<Vec<u32>>,
+    vals: Vec<Val>,
+    texts: Vec<Text>,
+    index: HashMap<Bytes, u32>,
+    bits: Vec<u64>,
+    done: Vec<u32>,
+    steps: Vec<[u32; transform::COUNT]>,
+    stages: Vec<u32>,
+    unions: Unions,
+    groups: Unions,
+    tx: Vec<Option<Bytes>>,
+}
+
+/// So many are kept, for requests that a worker has at the same time.
+const SPARE: usize = 8;
+/// Of all together. An unusual request must not cost memory for good; one with
+/// 1,000 parameters needs about 1 MB.
+const MAX_SPARE_BYTES: usize = 4 << 20;
+
+thread_local! {
+    static TABLES: std::cell::RefCell<Vec<Tables>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl Tables {
+    fn bytes(&self) -> usize {
+        use std::mem::size_of;
+        self.vars.iter().map(|v| v.capacity() * 4).sum::<usize>() + self.vals.capacity() * size_of::<Val>()
+            + self.texts.capacity() * size_of::<Text>() + self.index.capacity() * size_of::<(Bytes, u32)>()
+            + (self.bits.capacity() + self.unions.bits.capacity() + self.groups.bits.capacity()) * 8
+            + (self.done.capacity() + self.stages.capacity()) * 4 + self.steps.capacity() * size_of::<[u32; transform::COUNT]>()
+    }
+    /// Nothing of a request may be left when the next one gets the tables.
+    fn clear(&mut self) {
+        let Tables { vars, vals, texts, index, bits, done, steps, stages, unions, groups, tx } = self;
+        vars.iter_mut().for_each(Vec::clear);
+        vals.clear();
+        texts.clear();
+        index.clear();
+        bits.clear();
+        done.clear();
+        steps.clear();
+        stages.clear();
+        unions.clear(0, 0);
+        groups.clear(0, 0);
+        tx.clear();
+    }
+}
+
+impl Drop for Tx {
+    fn drop(&mut self) {
+        use std::mem::take;
+        let mut t = Tables {
+            vars: take(&mut self.vars), vals: take(&mut self.vals), texts: take(&mut self.texts), index: take(&mut self.index),
+            bits: take(&mut self.bits), done: take(&mut self.done), steps: take(&mut self.steps), stages: take(&mut self.stages),
+            unions: take(&mut self.unions), groups: take(&mut self.groups), tx: take(&mut self.tx),
+        };
+        let bytes = t.bytes();
+        if bytes > MAX_SPARE_BYTES {
+            return;
+        }
+        t.clear();
+        // Not there any more when the thread ends.
+        let _ = TABLES.try_with(|all| {
+            if let Ok(mut all) = all.try_borrow_mut() {
+                if all.len() < SPARE && bytes + all.iter().map(Tables::bytes).sum::<usize>() <= MAX_SPARE_BYTES {
+                    all.push(t);
+                }
+            }
+        });
+    }
+}
+
 impl Tx {
     pub fn new(rules: Rc<RuleSet>, mode: Option<Mode>) -> Tx {
+        let mut t = TABLES.with(|all| all.borrow_mut().pop()).unwrap_or_default();
+        t.vars.resize(VAR_COUNT, Vec::new());
+        t.tx.resize(rules.names.list.len(), None);
         let c = &rules.cfg;
         Tx {
-            vars: vec![Vec::new(); VAR_COUNT], vals: Vec::with_capacity(64), texts: Vec::with_capacity(64),
-            index: HashMap::with_capacity(64), bits: vec![], done: vec![], steps: vec![], stages: vec![], unions: Unions::default(), groups: Unions::default(), tx: HashMap::with_capacity(64), matched: vec![], mode: mode.unwrap_or(c.mode),
+            vars: t.vars, vals: t.vals, texts: t.texts, index: t.index, bits: t.bits, done: t.done, steps: t.steps, stages: t.stages,
+            unions: t.unions, groups: t.groups, tx: t.tx, more_tx: HashMap::new(), matched: vec![], mode: mode.unwrap_or(c.mode),
             hits: vec![], verdict: None, would: None, allow_all: false, allow_request: false,
             removed: Default::default(), excluded: vec![], processor: None, force_body: false,
             body_access: c.body_access, resp_access: c.resp_access, remote: None, content_type: vec![], content_types: 0, body_failed: false,
@@ -262,10 +350,29 @@ impl Tx {
         self.vars[Var::ArgsNames as usize].push(id - 1);
     }
     pub fn set_tx(&mut self, key: &str, val: &[u8]) {
-        self.tx.insert(key.as_bytes().to_vec(), val.to_vec());
+        self.store(key.as_bytes(), Some(val.into()));
     }
     pub fn get_tx(&self, key: &str) -> Option<&[u8]> {
-        self.tx.get(key.as_bytes()).map(Vec::as_slice)
+        self.look_up(key.as_bytes()).map(|v| &v[..])
+    }
+    fn look_up(&self, name: &[u8]) -> Option<&Bytes> {
+        match self.rules.names.find(name) {
+            Some(n) => self.tx[n as usize].as_ref(),
+            None => self.more_tx.get(name),
+        }
+    }
+    fn store(&mut self, name: &[u8], val: Option<Bytes>) {
+        match (self.rules.names.find(name), val) {
+            (Some(n), val) => self.tx[n as usize] = val,
+            (None, Some(val)) => { self.more_tx.insert(name.to_vec(), val); }
+            (None, None) => { self.more_tx.remove(name); }
+        }
+    }
+    fn tx_value(&self, name: &Name) -> Option<&Bytes> {
+        match self.tx.get(name.slot as usize) {
+            Some(v) => v.as_ref(),
+            None => self.look_up(&name.text),
+        }
     }
 
     // -------------------------------------------------------------- input
@@ -668,66 +775,75 @@ impl Tx {
         bits
     }
 
-    fn add_bits(&mut self, union: &mut [u64], text: u32, chain: usize) {
+    /// Adds the bits of what a chain makes of this text to the last of the sets
+    /// for groups or for variables.
+    fn add_bits(&mut self, group: bool, text: u32, chain: usize) {
+        let words = self.rules.words();
         let mut seen = self.seen(text, chain);
         while let Some(t) = self.next_seen(&mut seen) {
-            for (u, b) in union.iter_mut().zip(self.scan(t)) {
+            self.scan(t);
+            let sets = if group { &mut self.groups.bits } else { &mut self.unions.bits };
+            let start = sets.len() - words;
+            for (u, b) in sets[start..].iter_mut().zip(&self.bits[t as usize * words..][..words]) {
                 *u |= b;
             }
         }
     }
 
-    /// Union, over every value of a variable, of the rules it could match. None
-    /// when the time is up.
-    fn union_bits(&mut self, var: Var, chain: usize) -> Option<Rc<[u64]>> {
+    /// Union, over every value of a variable, of the rules it could match. False
+    /// when the time is up, and then it is not there.
+    fn union_bits(&mut self, var: Var, chain: usize) -> bool {
         let key = var as usize * self.rules.chains.len() + chain;
-        if let Some(b) = self.unions.get(key) {
-            return Some(b.clone());
+        if self.unions.at[key] != 0 {
+            return true;
         }
-        let mut whole = vec![0u64; self.rules.words()];
+        let start = self.unions.begin();
         for n in 0..self.vars[var as usize].len() {
             if self.budget.over {
-                return None;
+                self.unions.bits.truncate(start);
+                return false;
             }
             let text = self.vals[self.vars[var as usize][n] as usize].text;
-            self.add_bits(&mut whole, text, chain);
+            self.add_bits(false, text, chain);
         }
-        Some(self.unions.insert(key, whole))
+        self.unions.keep(key);
+        true
     }
 
     /// Union, over every value a group of rules looks at, of the rules it could
     /// match. Exclusions are ignored here, which only errs towards running a rule.
-    /// Incomplete, and not kept, when the time is up.
-    fn group_bits(&mut self, group: usize) -> Rc<[u64]> {
-        if let Some(b) = self.groups.get(group) {
-            return b.clone();
-        }
+    /// When the time is up it is not there: check the budget before using it.
+    #[cold]
+    fn group_bits(&mut self, group: usize) {
         let rules = self.rules.clone();
         let g = &rules.groups[group];
-        let mut union = vec![0u64; rules.words()];
+        let start = self.groups.begin();
         for t in g.targets.iter().filter(|t| !t.exclude) {
             if matches!(t.sel, Sel::All) {
-                let Some(whole) = self.union_bits(t.var, g.chain_id) else {
-                    return union.into();
-                };
-                for (u, b) in union.iter_mut().zip(whole.iter()) {
+                if !self.union_bits(t.var, g.chain_id) {
+                    self.groups.bits.truncate(start);
+                    return;
+                }
+                let whole = self.unions.get(t.var as usize * rules.chains.len() + g.chain_id).unwrap_or(&[]);
+                for (u, b) in self.groups.bits[start..].iter_mut().zip(whole) {
                     *u |= b;
                 }
             } else {
                 for n in 0..self.vars[t.var as usize].len() {
                     if self.budget.over {
-                        return union.into();
+                        self.groups.bits.truncate(start);
+                        return;
                     }
                     let v = &self.vals[self.vars[t.var as usize][n] as usize];
                     self.budget.take(v.key.len());
                     if t.sel.matches(&v.key) {
                         let text = v.text;
-                        self.add_bits(&mut union, text, g.chain_id);
+                        self.add_bits(true, text, g.chain_id);
                     }
                 }
             }
         }
-        self.groups.insert(group, union)
+        self.groups.keep(group);
     }
 
     fn is_excluded(&self, targets: &[Target], rule: Option<u32>, var: Var, key: &[u8]) -> bool {
@@ -743,9 +859,10 @@ impl Tx {
         let last = self.matched.last();
         match t.var {
             Var::Tx => match &t.sel {
-                Sel::Key(k) => self.tx.get(&k[..]).map(|v| (k.clone(), v.clone())).into_iter().collect(),
+                Sel::Key(k) => self.look_up(k).map(|v| (k.clone(), v.to_vec())).into_iter().collect(),
                 sel => {
-                    let mut all: Vec<_> = self.tx.iter().filter(|(k, _)| sel.matches(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+                    let mut all: Vec<_> = self.rules.names.list.iter().zip(&self.tx).filter_map(|(k, v)| Some((k, v.as_ref()?))).chain(&self.more_tx)
+                        .filter(|(k, _)| sel.matches(k)).map(|(k, v)| (k.clone(), v.to_vec())).collect();
                     all.sort();
                     all
                 }
@@ -763,7 +880,7 @@ impl Tx {
         for p in &m.0 {
             match p {
                 Piece::Text(t) => out.extend_from_slice(t),
-                Piece::Var(Var::Tx, Some(k)) => out.extend_from_slice(self.tx.get(k).map_or(b"", Vec::as_slice)),
+                Piece::Tx(name) => out.extend_from_slice(self.tx_value(name).map_or(b"", |v| v)),
                 Piece::Var(v, key) if v.dynamic() => {
                     let sel = key.clone().map_or(Sel::All, Sel::Key);
                     if let Some((_, v)) = self.dynamic(&Target { var: *v, sel, count: false, exclude: false }).first() {
@@ -782,10 +899,31 @@ impl Tx {
         out
     }
 
+    /// The same as a value to keep. Mostly a fixed text or another variable, and
+    /// then nothing is copied.
+    fn expand_value(&self, m: &Macro) -> Bytes {
+        match &m.0[..] {
+            [Piece::Text(t)] => t.clone(),
+            [Piece::Tx(name)] => self.tx_value(name).cloned().unwrap_or_default(),
+            _ => self.expand(m).into(),
+        }
+    }
+
+    fn set_var(&mut self, key: &Key, val: Option<Bytes>) {
+        match key {
+            Key::Fixed(name) if (name.slot as usize) < self.tx.len() => self.tx[name.slot as usize] = val,
+            Key::Fixed(name) => self.store(&name.text, val),
+            Key::Made(m) => self.store(&self.expand(m).to_ascii_lowercase(), val),
+        }
+    }
+
     fn test(&self, op: &Op, v: &[u8], caps: &mut Option<Vec<Vec<u8>>>) -> bool {
         let with = |m: &Macro, f: &dyn Fn(&[u8]) -> bool| match m.literal() {
             Some(l) => f(l),
-            None => f(&self.expand(m)),
+            None => match &m.0[..] {
+                [Piece::Tx(name)] => f(self.tx_value(name).map_or(b"", |v| v)),
+                _ => f(&self.expand(m)),
+            },
         };
         match op {
             Op::Rx(r) => match caps {
@@ -857,18 +995,19 @@ impl Tx {
     fn run_setvars(&mut self, link: &Link, times: i64) {
         for s in &link.setvars {
             match s {
-                SetVar::Unset(k) => {
-                    let k = self.expand(k).to_ascii_lowercase();
-                    self.tx.remove(&k);
-                }
+                SetVar::Unset(k) => self.set_var(k, None),
                 SetVar::Set(k, v) => {
-                    let (k, v) = (self.expand(k).to_ascii_lowercase(), self.expand(v));
-                    self.tx.insert(k, v);
+                    let v = self.expand_value(v);
+                    self.set_var(k, Some(v));
                 }
                 SetVar::Add(k, v, sign) => {
-                    let (k, v) = (self.expand(k).to_ascii_lowercase(), atoi(&self.expand(v)));
-                    let old = self.tx.get(&k).map_or(0, |o| atoi(o));
-                    self.tx.insert(k, old.saturating_add(v.saturating_mul(*sign).saturating_mul(times)).to_string().into_bytes());
+                    let add = atoi(&self.expand_value(v)).saturating_mul(*sign).saturating_mul(times);
+                    let old = match k {
+                        Key::Fixed(name) => self.tx_value(name),
+                        Key::Made(m) => self.look_up(&self.expand(m).to_ascii_lowercase()),
+                    };
+                    let sum = old.map_or(0, |o| atoi(o)).saturating_add(add);
+                    self.set_var(k, Some(sum.to_string().as_bytes().into()));
                 }
             }
         }
@@ -885,11 +1024,8 @@ impl Tx {
         self.matched.push(Matched { name, value });
         if link.capture {
             let caps = caps.unwrap_or_default();
-            for i in 0..10u8 {
-                match caps.get(i as usize) {
-                    Some(c) => self.tx.insert(vec![b'0' + i], c.clone()),
-                    None => self.tx.remove(&[b'0' + i][..]),
-                };
+            for (i, slot) in self.tx.iter_mut().take(10).enumerate() {
+                *slot = caps.get(i).map(|c| c[..].into());
             }
         }
         self.run_setvars(link, times);
@@ -902,17 +1038,15 @@ impl Tx {
         }
         // A single TX variable, as in the many rules that only look at settings:
         // most do not match, and then nothing has to be copied.
-        if let ([Target { var: Var::Tx, sel: Sel::Key(k), count: false, exclude: false }], true) = (&link.targets[..], link.transforms.is_empty()) {
-            let Some(v) = self.tx.get(&k[..]) else { return false };
+        if link.tx != UNKNOWN {
+            let Some(v) = &self.tx[link.tx as usize] else { return false };
             self.budget.take(v.len());
             if self.test(&link.op, v, &mut None) == link.negate {
                 return false;
             }
         }
-        let previous = std::mem::take(&mut self.matched);
         // Dynamic targets of this link refer to the previous link's matches.
         let mut dynamic: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        self.matched = previous;
         for t in link.targets.iter().filter(|t| !t.exclude) {
             if t.count {
                 let n = if t.var.dynamic() {
@@ -1047,8 +1181,9 @@ impl Tx {
     }
 
     fn forget_unions(&mut self) {
-        self.groups.clear(self.rules.groups.len());
-        self.unions.clear(VAR_COUNT * self.rules.chains.len());
+        let words = self.rules.words();
+        self.groups.clear(self.rules.groups.len(), words);
+        self.unions.clear(VAR_COUNT * self.rules.chains.len(), words);
     }
 
     fn prepare(&mut self, phase: usize) {
@@ -1106,26 +1241,31 @@ impl Tx {
         }
         self.prepare(phase);
         let rules = self.rules.clone();
-        let items = &rules.phases[phase - 1];
+        let (items, gates, words) = (&rules.phases[phase - 1], &rules.gates[phase - 1], rules.words());
         let mut i = 0;
         while i < items.len() && !self.budget.over {
+            #[cfg(feature = "trace")]
+            let _timer = if let Item::Rule(rule) = &items[i] { Some(Timer(std::time::Instant::now(), rule.id, self.trace.clone())) } else { None };
+            // Cheapest test first: can any value contain what this rule needs?
+            let gate = gates[i];
+            if gate.group != NO_GROUP {
+                if self.groups.at[gate.group as usize] == 0 {
+                    self.group_bits(gate.group as usize);
+                    if self.budget.over {
+                        break;
+                    }
+                }
+                let set = self.groups.at[gate.group as usize] as usize - 1;
+                if self.groups.bits[set * words + gate.word as usize] & gate.mask == 0 {
+                    i += 1;
+                    continue;
+                }
+            }
             let Item::Rule(rule) = &items[i] else {
                 i += 1;
                 continue;
             };
             i += 1;
-            #[cfg(feature = "trace")]
-            let _timer = Timer(std::time::Instant::now(), rule.id, self.trace.clone());
-            // Cheapest test first: can any value contain what this rule needs?
-            if let Some(bit) = rule.links[0].bit {
-                let possible = has(&self.group_bits(rule.links[0].group), bit);
-                if self.budget.over {
-                    break;
-                }
-                if !possible {
-                    continue;
-                }
-            }
             if !self.removed.is_empty() && self.removed.contains(&rule.id) {
                 continue;
             }
@@ -1349,5 +1489,34 @@ SecRule TX:s "@eq 10" "id:2,phase:2,pass,log""#;
     fn a_body_that_cannot_be_parsed_stays_visible_as_a_whole() {
         let t = after_request(b"/", &[("Content-Type", "multipart/form-data")], b"some text");
         assert_eq!(values(&t, Var::Body), ["=some text"]);
+    }
+
+    #[test]
+    fn nothing_of_a_request_is_left_for_the_next() {
+        let rules = |text: &str| {
+            let mut p = crate::seclang::Parser::default();
+            p.text(text, ".".as_ref(), "t").unwrap();
+            Rc::new(p.finish().unwrap())
+        };
+        let a = rules("SecRuleEngine On\nSecRule ARGS \"@contains evil\" \"id:1,phase:2,pass,log,capture,setvar:tx.seen=%{MATCHED_VAR},setvar:tx.%{MATCHED_VAR_NAME}=1\"");
+        let b = rules("SecRuleEngine On\nSecRule &TX:/./ \"!@eq 0\" \"id:1,phase:2,pass,log\"\nSecRule &ARGS \"!@eq 0\" \"id:2,phase:2,pass,log\"\n\
+            SecRule TX:seen|TX:0|TX:args:x \"@rx .\" \"id:3,phase:2,pass,log\"\nSecRule ARGS|REQUEST_HEADERS \"@rx evil\" \"id:4,phase:2,pass,log,t:lowercase\"");
+        let run = |rules: &Rc<RuleSet>, uri: &[u8]| {
+            let mut t = Tx::new(rules.clone(), None);
+            t.request_line(b"GET", uri, b"HTTP/1.1", uri);
+            t.run(1);
+            t.request_body(b"", false);
+            t.run(2);
+            (t.hits.iter().map(|h| h.rule).collect::<Vec<_>>(), t.get_tx("seen").map(<[u8]>::to_vec))
+        };
+        let large = [&b"/?x=evil&y="[..], &b"%41b".repeat(200_000)].concat();
+        for uri in [&b"/?x=evil1"[..], &large] {
+            assert_eq!(run(&a, uri), (vec![1], Some(b"evil1"[..if uri.len() > 20 { 4 } else { 5 }].to_vec())));
+            assert_eq!(run(&b, b"/"), (vec![], None));
+            assert_eq!(run(&a, b"/"), (vec![], None));
+        }
+        TABLES.with(|t| {
+            assert!(!t.borrow().is_empty() && t.borrow().iter().map(Tables::bytes).sum::<usize>() <= MAX_SPARE_BYTES);
+        });
     }
 }

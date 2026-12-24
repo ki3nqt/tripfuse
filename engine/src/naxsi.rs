@@ -76,7 +76,7 @@ fn zones(text: &str, whitelist: bool) -> Result<Zones, Error> {
 }
 
 fn link(targets: Vec<Target>, op: Op) -> Link {
-    Link {
+    Link { tx: UNKNOWN,
         targets, op, negate: false, transforms: vec![], chain_id: 0, multi: false, capture: false, setvars: vec![],
         ctls: vec![], bit: None, group: 0, needs: Needs::default(), count: false,
     }
@@ -84,7 +84,7 @@ fn link(targets: Vec<Target>, op: Op) -> Link {
 
 fn rule(id: u32, msg: &str, links: Vec<Link>) -> Rule {
     Rule {
-        id, phase: 2, links, msg: Macro(vec![Piece::Text(msg.as_bytes().to_vec())]), logdata: Macro::default(),
+        id, phase: 2, links, msg: Macro(vec![Piece::Text(msg.as_bytes().into())]), logdata: Macro::default(),
         tags: vec!["naxsi".into()], severity: None, disruptive: Disruptive::None, status: 403, log: false, skip: 0,
         skip_after: None, jump: 0,
     }
@@ -104,10 +104,10 @@ fn url_links(url: Vec<(Sel, Var)>) -> Result<Vec<Link>, Error> {
 
 fn score_key(name: &str) -> Result<Macro, Error> {
     let n = name.strip_prefix('$').ok_or_else(|| format!("bad score name {name}"))?;
-    Ok(Macro(vec![Piece::Text(format!("naxsi_{}", n.to_ascii_lowercase()).into_bytes())]))
+    Ok(Macro(vec![Piece::Text(format!("naxsi_{}", n.to_ascii_lowercase()).into_bytes().into())]))
 }
 fn number(n: u32) -> Macro {
-    Macro(vec![Piece::Text(n.to_string().into_bytes())])
+    Macro(vec![Piece::Text(n.to_string().into_bytes().into())])
 }
 
 impl Naxsi {
@@ -160,7 +160,7 @@ impl Naxsi {
                             deny = true;
                         } else {
                             let (name, n) = s.split_once(':').ok_or_else(|| format!("bad score {s}"))?;
-                            scores.push(SetVar::Add(score_key(name)?, number(n.parse().map_err(|_| "bad score")?), 1));
+                            scores.push(SetVar::Add(score_key(name)?.into(), number(n.parse().map_err(|_| "bad score")?), 1));
                         }
                     }
                 }
@@ -304,7 +304,7 @@ mod tests {
             t.request_body(body.as_bytes(), false);
             t.run(2);
         }
-        t.verdict.map_or(0, |v| v.rule)
+        t.verdict.as_ref().map_or(0, |v| v.rule)
     }
 
     const RULE: &str = "MainRule \"str:evil\" \"msg:t\" \"mz:ARGS|BODY|URL\" \"s:$SQL:4\" id:1001;\n";

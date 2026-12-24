@@ -86,8 +86,49 @@ pub struct Target {
 pub struct Macro(pub Vec<Piece>);
 #[derive(Clone, Debug)]
 pub enum Piece {
-    Text(Vec<u8>),
+    Text(std::rc::Rc<[u8]>),
     Var(Var, Option<Vec<u8>>),
+    /// A single TX variable.
+    Tx(Name),
+}
+
+/// Name of a TX variable, lower case. The rule set numbers the names it knows,
+/// so that most requests need no look-up by name.
+#[derive(Clone, Debug)]
+pub struct Name {
+    pub text: Vec<u8>,
+    /// Place in RuleSet::names, or UNKNOWN; then the text has to be looked up.
+    pub slot: u32,
+}
+pub const UNKNOWN: u32 = u32::MAX;
+
+/// The names of all TX variables that the rules mention. The first ten are the
+/// captures 0 to 9.
+#[derive(Default)]
+pub struct Names {
+    pub list: Vec<Vec<u8>>,
+    index: HashMap<Vec<u8>, u32>,
+}
+impl Names {
+    pub fn find(&self, name: &[u8]) -> Option<u32> {
+        self.index.get(name).copied()
+    }
+    fn number(&mut self, name: &[u8]) -> u32 {
+        if let Some(n) = self.find(name) {
+            return n;
+        }
+        let n = self.list.len() as u32;
+        self.list.push(name.to_vec());
+        self.index.insert(name.to_vec(), n);
+        n
+    }
+    fn resolve(&mut self, m: &mut Macro) {
+        for p in &mut m.0 {
+            if let Piece::Tx(name) = p {
+                name.slot = self.number(&name.text);
+            }
+        }
+    }
 }
 impl Macro {
     pub fn literal(&self) -> Option<&[u8]> {
@@ -126,9 +167,24 @@ pub enum Cmp { Eq, Ge, Gt, Le, Lt }
 
 #[derive(Debug, Clone)]
 pub enum SetVar {
-    Set(Macro, Macro),
-    Add(Macro, Macro, i64),
-    Unset(Macro),
+    Set(Key, Macro),
+    Add(Key, Macro, i64),
+    Unset(Key),
+}
+
+/// Which variable is set: nearly always a fixed name.
+#[derive(Debug, Clone)]
+pub enum Key {
+    Fixed(Name),
+    Made(Macro),
+}
+impl From<Macro> for Key {
+    fn from(m: Macro) -> Key {
+        match m.literal() {
+            Some(l) => Key::Fixed(Name { text: l.to_ascii_lowercase(), slot: UNKNOWN }),
+            None => Key::Made(m),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -188,6 +244,8 @@ pub struct Link {
     /// Bit in the prefilter, if one applies.
     pub bit: Option<usize>,
     pub group: usize,
+    /// Of the TX variable, if that is all the link looks at.
+    pub tx: u32,
     pub(crate) needs: Needs,
     /// setvar additions apply once per occurrence, not once per value (NAXSI).
     pub(crate) count: bool,
@@ -265,6 +323,17 @@ pub struct Chain {
     pub multi: bool,
 }
 
+/// What run_rules needs to pass over a rule, in the order of the rules. They are
+/// next to each other in memory, the rules are not.
+#[derive(Clone, Copy)]
+pub struct Gate {
+    /// NO_GROUP: nothing rules this one out beforehand.
+    pub group: u32,
+    pub word: u32,
+    pub mask: u64,
+}
+pub const NO_GROUP: u32 = u32::MAX;
+
 pub struct Group {
     pub targets: Vec<Target>,
     pub chain_id: usize,
@@ -272,6 +341,8 @@ pub struct Group {
 
 pub struct RuleSet {
     pub phases: [Vec<Item>; 5],
+    pub gates: [Vec<Gate>; 5],
+    pub names: Names,
     pub chains: Vec<Chain>,
     pub prefilter: Option<Prefilter>,
     pub groups: Vec<Group>,
@@ -426,18 +497,19 @@ fn compile_macro(s: &str) -> Result<Macro, Error> {
     while let Some(i) = rest.find("%{") {
         let Some(end) = rest[i..].find('}') else { break };
         if i > 0 {
-            out.push(Piece::Text(rest.as_bytes()[..i].to_vec()));
+            out.push(Piece::Text(rest.as_bytes()[..i].into()));
         }
         let name = &rest[i + 2..i + end];
         let (coll, key) = name.split_once(['.', ':']).map_or((name, None), |(a, b)| (a, Some(b)));
         match var_by_name(&coll.to_ascii_uppercase()) {
+            Some(Var::Tx) if key.is_some() => out.push(Piece::Tx(Name { text: key.unwrap_or("").to_ascii_lowercase().into_bytes(), slot: UNKNOWN })),
             Some(v) => out.push(Piece::Var(v, key.map(|k| k.to_ascii_lowercase().into_bytes()))),
             None => return Err(format!("unknown variable %{{{name}}}")),
         }
         rest = &rest[i + end + 1..];
     }
     if !rest.is_empty() {
-        out.push(Piece::Text(rest.as_bytes().to_vec()));
+        out.push(Piece::Text(rest.as_bytes().into()));
     }
     Ok(Macro(out))
 }
@@ -556,6 +628,17 @@ pub fn in_ranges(id: u32, ranges: &[(u32, u32)]) -> bool {
 /// ModSecurity phrases may contain |hex| sections.
 fn phrases(list: &str) -> Vec<Vec<u8>> {
     list.split_ascii_whitespace().map(|p| p.as_bytes().to_ascii_lowercase()).collect()
+}
+
+/// Of longer literals the prefilter looks for the beginning only. With CRS 4 this
+/// makes the automaton eleven times smaller (8 MB), and rules out nearly as much.
+const MAX_LITERAL: usize = 8;
+
+/// One look-up for each byte, for more memory. All worker processes share it.
+fn build_dfa(patterns: &[Vec<u8>]) -> Result<AhoCorasick, Error> {
+    AhoCorasickBuilder::new().ascii_case_insensitive(true).match_kind(MatchKind::Standard).prefilter(false)
+        .start_kind(aho_corasick::StartKind::Unanchored)
+        .kind(Some(AhoCorasickKind::DFA)).build(patterns).map_err(|e| e.to_string())
 }
 
 fn build_ac(patterns: &[Vec<u8>]) -> Result<AhoCorasick, Error> {
@@ -725,12 +808,12 @@ fn parse_setvar(s: &str) -> Result<Option<SetVar>, Error> {
     }
     let key = compile_macro(&key.trim().to_ascii_lowercase())?;
     if unset {
-        return Ok(Some(SetVar::Unset(key)));
+        return Ok(Some(SetVar::Unset(key.into())));
     }
     Ok(Some(match value.as_bytes().first() {
-        Some(b'+') => SetVar::Add(key, compile_macro(&value[1..])?, 1),
-        Some(b'-') => SetVar::Add(key, compile_macro(&value[1..])?, -1),
-        _ => SetVar::Set(key, compile_macro(value)?),
+        Some(b'+') => SetVar::Add(key.into(), compile_macro(&value[1..])?, 1),
+        Some(b'-') => SetVar::Add(key.into(), compile_macro(&value[1..])?, -1),
+        _ => SetVar::Set(key.into(), compile_macro(value)?),
     }))
 }
 
@@ -912,7 +995,7 @@ impl Parser {
         let d = self.defaults.get(&phase).cloned()
             .unwrap_or(Defaults { disruptive: Disruptive::None, status: 403, log: true, transforms: vec![] });
         let mut link = Link {
-            targets, op, negate, transforms: d.transforms.clone(), chain_id: 0, multi: false, capture: false,
+            targets, op, negate, transforms: d.transforms.clone(), chain_id: 0, tx: UNKNOWN, multi: false, capture: false,
             setvars: vec![], ctls: vec![], bit: None, group: 0, needs, count: false,
         };
         let first = self.pending.is_none();
@@ -1042,7 +1125,11 @@ impl Parser {
                     if lits.is_none() {
                         without_literal.push(bit);
                     }
-                    for l in lits.into_iter().flatten() {
+                    // The first bytes will do: what contains the whole contains them.
+                    let mut lits: Vec<_> = lits.into_iter().flatten().map(|mut l| { l.truncate(MAX_LITERAL); l }).collect();
+                    lits.sort();
+                    lits.dedup();
+                    for l in lits {
                         literals.entry(l).or_default().push(bit as u32);
                     }
                     if mask != 0 {
@@ -1065,7 +1152,7 @@ impl Parser {
             without_literal.iter().for_each(|b| start[b / 64] |= 1 << (b % 64));
             let sets_of = Box::new(std::array::from_fn(|b| byte_sets.iter().enumerate()
                 .filter(|(_, s)| s.has(b as u8)).fold(0, |m, (n, _)| m | 1 << n)));
-            Some(Prefilter { ac: build_ac(&pats)?, bits, start, sets_of, needs })
+            Some(Prefilter { ac: build_dfa(&pats)?, bits, start, sets_of, needs })
         };
         let known: Vec<(u32, Vec<String>)> = self.items.iter().flatten()
             .filter_map(|i| if let Item::Rule(r) = i { Some((r.id, r.tags.clone())) } else { None }).collect();
@@ -1081,9 +1168,41 @@ impl Parser {
                 *ids = hit.into();
             }
         }
+        let mut names = Names::default();
+        (0..10).for_each(|n| { names.number(n.to_string().as_bytes()); });
+        for item in self.items.iter_mut().flatten() {
+            let Item::Rule(rule) = item else { continue };
+            names.resolve(&mut rule.msg);
+            names.resolve(&mut rule.logdata);
+            for link in &mut rule.links {
+                if let Op::StrEq(m) | Op::Contains(m) | Op::ContainsWord(m) | Op::BeginsWith(m) | Op::EndsWith(m) | Op::Within(m) | Op::Num(_, m) = &mut link.op {
+                    names.resolve(m);
+                }
+                for s in &mut link.setvars {
+                    let (SetVar::Set(key, _) | SetVar::Add(key, _, _) | SetVar::Unset(key)) = &mut *s;
+                    match key {
+                        Key::Fixed(name) => name.slot = names.number(&name.text),
+                        Key::Made(m) => names.resolve(m),
+                    }
+                    if let SetVar::Set(_, m) | SetVar::Add(_, m, _) = s {
+                        names.resolve(m);
+                    }
+                }
+                if let ([Target { var: Var::Tx, sel: Sel::Key(k), count: false, exclude: false }], true) = (&link.targets[..], link.transforms.is_empty()) {
+                    link.tx = names.number(k);
+                }
+            }
+        }
+        let gates = std::array::from_fn(|phase| self.items[phase].iter().map(|item| match item {
+            Item::Rule(rule) => match &rule.links[0] {
+                Link { bit: Some(bit), group, .. } => Gate { group: *group as u32, word: *bit as u32 / 64, mask: 1 << (bit % 64) },
+                _ => Gate { group: NO_GROUP, word: 0, mask: 0 },
+            },
+            Item::Marker(_) => Gate { group: NO_GROUP, word: 0, mask: 0 },
+        }).collect());
         self.warnings.sort();
         self.warnings.dedup();
-        Ok(RuleSet { phases: self.items, chains, prefilter, groups, cfg: self.cfg, warnings: self.warnings, rules: count })
+        Ok(RuleSet { gates, names, phases: self.items, chains, prefilter, groups, cfg: self.cfg, warnings: self.warnings, rules: count })
     }
 }
 
@@ -1147,7 +1266,7 @@ mod tests {
             t.request_body(body.as_bytes(), false);
             t.run(2);
         }
-        t.verdict.map_or(0, |v| v.rule)
+        t.verdict.as_ref().map_or(0, |v| v.rule)
     }
 
     #[test]

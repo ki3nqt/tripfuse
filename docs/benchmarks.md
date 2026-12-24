@@ -53,6 +53,22 @@ The same laptop, both versions side by side on one core, median of five runs:
 
 `tripfuse_metrics` costs less than 1% with NAXSI rules, median of nine runs, and nothing that stands out from the noise with CRS (-0.7 to -3.7%, median of five on a busier machine). Timing every request instead of one in 16 took up to 11% with NAXSI rules.
 
+### Later on 2026-12-24: less work around the rules
+
+A request without parameters spent a third of its time in the engine on memory management and a sixth on walking through the rules. Whole nginx, one worker, 16 connections, `5717d5c` and the new version by turns on the same core, median of five runs, on a laptop that was also doing other things. **Compare only within the table.**
+
+| Requests per second | CRS, `5717d5c` | CRS, now | | NAXSI rules, `5717d5c` | NAXSI rules, now | |
+|---|---|---|---|---|---|---|
+| GET | 5,603 | 7,448 | +33% | 33,070 | 39,075 | +18% |
+| GET, 6 parameters | 4,310 | 5,778 | +34% | 29,268 | 32,880 | +12% |
+| POST JSON, 2.4 kB | 1,118 | 1,280 | +15% | 6,300 | 8,176 | +30% |
+| POST form, 9.3 kB | 1,575 | 2,016 | +28% | 11,233 | 12,456 | +11% |
+| GET, SQL injection | 4,873 | 6,831 | +40% | 26,816 | 31,896 | +19% |
+
+In the engine alone, a form of 128 kB made of attack strings takes 23 ms, before 28 ms. A form with 1,000 short parameters: 1.7 ms, before 1.8 ms. The master process needs 32 MB with CRS, before 27 MB; the workers share it.
+
+What changed: a table of eight-byte masks decides which rules to pass over, so that the rules themselves are not touched; TX variables have numbers instead of names; the tables of one request are cleared and given to the next; and the prefilter has one look-up for each byte ([ADR 5](adr/0005-prefilter.md)). No check was left out: 204,128 random requests at paranoia level 4 gave the same rules, variables and data as before.
+
 ## Versions
 
 nginx 1.30.9, OWASP CRS 4.32.0, tripfuse 0.2.0, ModSecurity 3.0.16 with PCRE2, YAJL and libxml2, ModSecurity-nginx from its main branch, everything built with default options. A virtual machine with two CPU cores; the load generator ran on the same machine.

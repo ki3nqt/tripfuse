@@ -82,7 +82,6 @@ What an enterprise site needs and tripfuse does not have yet. **A** blocks produ
 | A | Known attacks on other engines not tried on ours | The ModSecurity advisories are mostly about bodies and transformations, where our own two bypasses were too. Passing all CRS tests does not cover them | ModSecurity advisories |
 | A | False positives on real traffic unknown | No trial yet | - |
 | B | One large request blocks a worker for up to `tripfuse_time_limit`, 250 ms by default | README, known limits | Separate process: open-appsec, CrowdSec |
-| B | No structured events, no metrics | Only error log lines and five variables | F5, CrowdSec |
 | B | All or nothing when rules change | `detect` or `on` per location, nothing per rule or share of traffic | F5: staged signatures |
 | B | Holds and counters end at one server | Shared memory of one nginx | CrowdSec: distributed decisions |
 | B | Must be built from source for each nginx version | No packages | Coraza connector: Ubuntu packages |
