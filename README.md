@@ -202,7 +202,7 @@ map $tripfuse_decoy_key $app { default shop; API_KEY shop_copy; }   # both are u
 location / { tripfuse_decoy_use watch; proxy_pass http://$app; }
 ```
 
-What this achieves against a public scanner is measured in [docs/decoys.md](docs/decoys.md). The reasons are in [ADR 14](docs/adr/0014-watch-instead-of-refuse.md).
+Against a public scanner that uses 200 addresses, a decoy path or file gave the first sign after 8 to 271 requests, the count of behaviour alone after 3,320 or more. With `watch`, no planted value could be told from a wrong one. [docs/decoys.md](docs/decoys.md) has the method, and what it does not show. The reasons are in [ADR 14](docs/adr/0014-watch-instead-of-refuse.md).
 
 **An attack that seems to succeed.** A decoy beside the path of an attacker is easily missed. This one lies on it:
 

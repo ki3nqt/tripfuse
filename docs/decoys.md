@@ -39,4 +39,63 @@ Answers to attacks are worth having if
 
 ## Results
 
-Not run yet.
+2026-12-24, nginx 1.30.9, CRS 4.32.0, module at `ab47306`, five runs of each. A range is the lowest and the highest run.
+
+**Is the scan noticed?** Requests until the first client touches a decoy or is held:
+
+| | From one address | From 200 addresses |
+|---|---:|---:|
+| `rules and tracker` | 30 to 33 | 3,320 to 3,972 |
+| `404 decoys` | 0 to 31 | 8 to 145 |
+| `files + refuse` | 30 to 33 | 32 to 271 |
+
+A scan from one address needs no decoys: the tracker finds it as fast. When the scan is spread, the tracker is blind for three quarters of it, and decoys are not. The rules refuse more than half of the requests in either case.
+
+**Is the file found and believed?**
+
+| | Runs in which the scanner reports the file, one address | 200 addresses |
+|---|---:|---:|
+| `before` | 3 of 5 | 5 of 5 |
+| `files + refuse` | 5 of 5 | 5 of 5 |
+| `files + watch` | 5 of 5 | 5 of 5 |
+
+The scanner reports two weaknesses of high severity, both for `/.env`. It never asked for the second file, whose path is only in the first.
+
+**What happens when the credentials are used?** Two values in each run, 10 runs of each defence:
+
+| | `refuse` | `watch` |
+|---|---:|---:|
+| Uses noticed | 20 of 20 | 20 of 20 |
+| Addresses that read the file and are named | 15 of 15 | 15 of 15 |
+| Planted value told apart from a wrong one | 20 of 20 | 0 of 20 |
+| Another customer behind the address that used it | Refused in 10 of 10 | Served in 10 of 10 |
+| The order of another customer is read | 10 of 10 | 10 of 10 |
+| and that request is marked as the attacker's | 0 of 10 | 10 of 10 |
+
+**Do answers to attacks mislead the scanner?** Weaknesses reported by the templates with the tag `lfi`, none of them real:
+
+| | From one address | From 200 addresses |
+|---|---:|---:|
+| `files + watch` | 0 | 0 |
+| `files + watch + answers` | 2 to 4 | 315 |
+
+From one address the hold comes after some 45 requests and ends the answers.
+
+**Customers:** 4,800 customers with 59,691 requests in 80 runs. None was refused, none appeared in an event with a reason.
+
+All six criteria are met.
+
+## What this does not show
+
+- **Nobody in it thinks.** A scanner compares patterns. Published work found that language models told to expect honeypots recognise them in 97% of cases instead of 19% ([arXiv 2609.26555](https://arxiv.org/abs/2609.26555); whole honeypots, not files like these). We have not measured this for our decoys.
+- **Criteria 4 and 5 were settled when the feature and the script were written.** They show that the module does what it says, not what an attacker does with it. A real one may use another address for every step, and then the last request is not marked either.
+- **Criterion 6 is easy.** Any few lines that answer every path with a list of accounts meet it, and a person who sees 315 findings on every path knows what that means. It makes the report of a scanner useless; it does not fool its reader.
+- **Decoys stopped nothing here.** With either way of dealing with the credentials, the order of the other customer could be read. Decoys tell you who is there. The weakness still has to be repaired. Another study came to the same result ([arXiv 2611.19295](https://arxiv.org/abs/2611.19295)).
+- **The customers are a script.** They never ask for the path of a decoy, so they say more about the tracker than about the decoys.
+
+## Run it again
+
+```
+bench/decoys/lab.py --nginx PREFIX --crs CRS --nuclei nuclei --templates nuclei-templates --runs 5
+bench/decoys/lab.py ... --what @lfi --only "files + watch,files + watch + answers"
+```

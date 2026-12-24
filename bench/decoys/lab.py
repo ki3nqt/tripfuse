@@ -12,7 +12,7 @@ import json
 import os
 import random
 import re
-import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -22,6 +22,7 @@ import urllib.parse
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+PORT = 8000  # and the two after it
 KEY = "real-key-of-the-mobile-app"
 USERS = {"mai": "correct-horse", "jo": "battery-staple"}
 
@@ -103,6 +104,10 @@ DEFENCES = {
 
 class Site:
     def __init__(self, a, defence):
+        for port in range(PORT, PORT + 3):  # or somebody else's server gets the requests
+            with socket.socket() as s:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s.bind(("127.0.0.1", port))
         self.folder = tempfile.TemporaryDirectory()
         self.dir = d = Path(self.folder.name)
         d.chmod(0o755)
@@ -130,18 +135,19 @@ http {{
     log_format e escape=none '$tripfuse_event'; access_log {d}/events.log e;
     split_clients $request_id $pool {{ {pool} }}
     upstream shop {{ server 127.0.0.1:{self.shop.server_port}; keepalive 32; }}
-    upstream site {{ server 127.0.0.1:8000; keepalive 32; }}
+    upstream site {{ server 127.0.0.1:{PORT}; keepalive 32; }}
     proxy_http_version 1.1; proxy_set_header Connection ""; proxy_set_header Host $http_host;
-    server {{ listen 127.0.0.1:8000; tripfuse on; tripfuse_rules_file {d}/rules.conf; {DEFENCES[defence].format(dir=d, here=HERE)}
+    server {{ listen 127.0.0.1:{PORT}; tripfuse on; tripfuse_rules_file {d}/rules.conf; {DEFENCES[defence].format(dir=d, here=HERE)}
               location / {{ proxy_pass http://shop; }} }}
-    server {{ listen 127.0.0.1:8001; access_log off; location / {{ proxy_set_header X-Real-IP $pool; proxy_pass http://site; }} }}
-    server {{ listen 127.0.0.1:8002; access_log off; location / {{ proxy_set_header X-Real-IP 192.0.2.10; proxy_pass http://site; }} }}
+    server {{ listen 127.0.0.1:{PORT + 1}; access_log off; location / {{ proxy_set_header X-Real-IP $pool; proxy_pass http://site; }} }}
+    server {{ listen 127.0.0.1:{PORT + 2}; access_log off; location / {{ proxy_set_header X-Real-IP 192.0.2.10; proxy_pass http://site; }} }}
 }}''')
         self.nginx = subprocess.Popen([a.nginx / "sbin/nginx", "-p", d, "-c", d / "nginx.conf", "-g", "daemon off;"], stderr=subprocess.DEVNULL)
         for _ in range(100):
-            if subprocess.run(["curl", "-s", "-o", "/dev/null", "-H", "X-Real-IP: 203.0.113.250", "http://127.0.0.1:8000/"]).returncode == 0:
+            if subprocess.run(["curl", "-s", "-o", "/dev/null", "-H", "X-Real-IP: 203.0.113.250", f"http://127.0.0.1:{PORT}/"]).returncode == 0:
                 return
             time.sleep(0.05)
+        self.nginx.kill()
         sys.exit("nginx did not start")
 
     def events(self):
@@ -156,8 +162,8 @@ http {{
         self.folder.cleanup()
 
 
-def curl(ip, path, *args, port=8000):
-    out = subprocess.run(["curl", "-s", "-m", "10", "-w", "\n%{http_code}", "-H", f"X-Real-IP: {ip}", *args, f"http://127.0.0.1:{port}{path}"], capture_output=True, text=True, errors="replace").stdout
+def curl(ip, path, *args, port=None):
+    out = subprocess.run(["curl", "-s", "-m", "10", "-w", "\n%{http_code}", "-H", f"X-Real-IP: {ip}", *args, f"http://127.0.0.1:{port or PORT}{path}"], capture_output=True, text=True, errors="replace").stdout
     body, _, status = out.rpartition("\n")
     return int(status), body
 
@@ -217,7 +223,7 @@ def one(a, defence, port):
         everything = site.events()
         events = [e for e in everything if not e["client"].startswith("100.64.")]
         alarm = next((i for i, e in enumerate(events) if e.get("reason") in ("held", "decoy", "decoy_credential")), None)
-        r = {"defence": defence, "addresses": "one" if port == 8002 else "200", "requests": len(events), "seconds": round(took),
+        r = {"defence": defence, "addresses": "one" if port == PORT + 2 else "200", "requests": len(events), "seconds": round(took),
              "customers": len(customers), "customer_requests": sum(c[1] for c in customers), "customers_refused": sum(c[2] > 0 for c in customers),
              "customers_suspected": len({e["client"] for e in everything if e["client"].startswith("100.64.") and (e.get("watched") or e.get("reason"))}),
              "findings": len(found),
@@ -268,7 +274,7 @@ def main():
         os.execvp("unshare", ["unshare", "-rn", "sh", "-c", 'ip link set lo up && exec "$0" "$@"', sys.executable, __file__, *sys.argv[1:]])
     if subprocess.run(["ip", "-o", "link"], capture_output=True, text=True).stdout.count("\n") != 1:
         sys.exit("there is more than the loopback interface")
-    todo = [(d, port) for d in a.only.split(",") for name, port in (("one", 8002), ("200", 8001)) if name in a.addresses.split(",")] * a.runs
+    todo = [(d, port) for d in a.only.split(",") for name, port in (("one", PORT + 2), ("200", PORT + 1)) if name in a.addresses.split(",")] * a.runs
     random.shuffle(todo)
     for defence, port in todo:
         print(json.dumps(one(a, defence, port)), flush=True)
