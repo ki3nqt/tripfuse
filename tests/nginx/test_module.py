@@ -464,6 +464,28 @@ SecRule ARGS:p "@streq 4" "id:35,phase:4,redirect:https://example.com/4"
         self.assertNotIn(b"SECRET", self.body())
 
 
+class Redirects(Base):
+    """What a second set of rules sees after an internal redirect."""
+
+    def begin(self, second, location=""):
+        (self.dir / "second.conf").write_text(second)
+        self.start(location=f"tripfuse on; tripfuse_rules_file rules.conf; {location} try_files /nope /second$uri;",
+                   server="location /second { tripfuse on; tripfuse_rules_file second.conf; rewrite ^/second(.*) $1 break; proxy_pass http://127.0.0.1:%d; }" % self.backend.server_port)
+
+    def test_body_is_not_forced_on_rules_that_do_not_read_it(self):
+        self.begin('SecRuleEngine On\nSecRequestBodyLimit 1000\nSecRule REQUEST_BODY|ARGS "@contains bbb" "id:1,phase:2,deny"\n')
+        self.assertEqual(self.curl("/x", "-d", "a=" + "b" * 5000), "200")
+        self.assertEqual(len(Backend.seen[-1][1]), 5002)
+
+    def test_body_is_read_for_the_second(self):
+        self.begin('SecRuleEngine On\nSecRequestBodyAccess On\nSecRule ARGS:a "@contains bbb" "id:1,phase:2,deny,status:402"\n')
+        self.assertEqual([self.curl("/x", "-d", f"a={v}") for v in ("bbb", "attack", "c")], ["402", "403", "200"])
+
+    def test_response_is_inspected_by_the_second(self):
+        self.begin('SecRuleEngine On\nSecResponseBodyAccess On\nSecRule RESPONSE_BODY "@contains SECRET" "id:1,phase:4,deny,status:402"\nSecRule RESPONSE_STATUS "@streq 404" "id:2,phase:3,deny,status:410"\n')
+        self.assertEqual([self.curl(p) for p in ("/leak", "/missing", "/x")], ["402", "410", "200"])
+
+
 class Agents(Base):
     def setUp(self):
         super().setUp()
@@ -744,6 +766,17 @@ SecRule TX:agent_id "@streq https://agent.test" "id:41,phase:1,pass,nolog,setvar
                    server="location /other { tripfuse on; tripfuse_rules_file other.conf; proxy_pass http://127.0.0.1:%d; }" % self.backend.server_port)
         self.assertEqual([self.curl("/", "-A", ua) for ua in ("HelpBot", "Firefox")], ["402", "200"])
 
+    def test_result_is_kept_where_there_is_no_list_of_agents(self):
+        agents = [dict(self.LOCAL[0], networks=["192.0.2.0/24"]), {"kind": "tool", "names": ["SomeTool"]}]
+        (self.dir / "agents.json").write_text(json.dumps({"agents": agents}))
+        (self.dir / "other.conf").write_text('SecRuleEngine On\nSecRule TX:agent "@streq invalid" "id:1,phase:1,deny,status:401"\nSecRule TX:agent "@streq claimed" "id:2,phase:1,deny,status:402"\n')
+        self.start(http=f"log_format k '$tripfuse_agent $tripfuse_agent_kind $tripfuse_agent_claim'; access_log {self.dir}/kinds.log k;",
+                   location="tripfuse on; tripfuse_rules_file rules.conf; tripfuse_agents agents.json; try_files /nope /other;",
+                   server=Metrics.SHOW + "location /other { tripfuse on; tripfuse_rules_file other.conf; proxy_pass http://127.0.0.1:%d; }" % self.backend.server_port)
+        self.assertEqual([self.curl("/", "-A", ua) for ua in ("HelpBot", "SomeTool", "Firefox")], ["401", "402", "200"])
+        self.assertEqual(self.log("kinds.log").splitlines(), ["invalid - assistant", "claimed - tool", "- - -"])
+        self.assertEqual([v for k, v in Metrics.metrics(self).items() if "agents_total" in k], [0, 1, 1])
+
     def test_logged_subrequests_do_not_count_as_requests(self):
         self.start(http="tripfuse_tracker_zone t:1m; log_subrequest on;", location=self.TRACK.replace("paths=20", "paths=4") + "mirror /copy;",
                    server="location = /copy { internal; return 403; }")
@@ -944,6 +977,14 @@ class DecoyFiles(Base):
         self.assertEqual([p for p, _ in Backend.seen], ["/"])
         time.sleep(3.1)
         self.assertEqual(self.as_client("192.0.2.9"), "200")
+
+    def test_a_credential_reported_in_detection_mode_is_refused_after_a_redirect(self):
+        proxy = "proxy_pass http://127.0.0.1:%d;" % self.backend.server_port
+        own = "tripfuse_rules_file rules.conf;"
+        self.begin(server=f"location /a {{ tripfuse detect; {own} try_files /nope /b; }} location /b {{ tripfuse on; {own} {proxy} }}")
+        key = self.fetch()["API_KEY"]
+        self.assertEqual(self.as_client("192.0.2.9", f"/a?k={key}"), "403")
+        self.assertEqual((self.events()[-1]["action"], self.events()[-1]["reason"]), ("blocked", "decoy_credential"))
 
     def test_error_page_for_a_part_that_does_not_exist(self):
         (self.dir / "html").mkdir()

@@ -37,6 +37,9 @@ static ngx_str_t  reasons[] = {
 enum { PASSED, DETECTED, BLOCKED, ANSWERED, ACTIONS };
 static ngx_str_t  actions[] = { ngx_string("passed"), ngx_string("detected"), ngx_string("blocked"), ngx_string("answered") };
 
+/* Of a look at who sends the request. */
+static ngx_str_t  results[] = { ngx_string("verified"), ngx_string("claimed"), ngx_string("invalid") };
+
 /* Upper ends of the ranges of inspection time, in microseconds. */
 static const ngx_uint_t  ranges[] = { 50, 100, 250, 500, 1000, 2500, 5000, 10000, 50000, 250000 };
 #define TIMED        16     /* one request in so many is timed: the clock is not free */
@@ -1338,7 +1341,7 @@ inspect(ngx_http_request_t *r)
 {
     int                        overflow, partial;
     u_char                    *copy = NULL;
-    ngx_uint_t                 fresh = 0, pqc_log = 0, verified = 0, denied, trusted, moved, spent_before = 0, timed = 0, reason = NO_REASON;
+    ngx_uint_t                 fresh = 0, pqc_log = 0, verified = 0, claimed = 0, denied, trusted, moved, spent_before = 0, timed = 0, reason = NO_REASON;
     loc_conf_t                *counted = NULL;
     ngx_str_t                  agent = ngx_null_string, kind = ngx_null_string, claim = ngx_null_string, word;
     ctx_t                     *ctx;
@@ -1422,9 +1425,12 @@ inspect(ngx_http_request_t *r)
         pqc_log = ctx->pqc_log;
         /* A location with a list of agents judges for itself, and an address
          * that was only a proxy's proves nothing. */
-        verified = ctx->verified && conf->agents.len == 0 && !moved;
-        agent = ctx->agent;
-        kind = ctx->agent_kind;
+        if (conf->agents.len == 0 && !moved) {
+            verified = ctx->verified;
+            claimed = ctx->claimed;
+            agent = ctx->agent;
+            kind = ctx->agent_kind;
+        }
         claim = ctx->agent_claim;
         fetched_by = ctx->fetched_by;
         fetched_n = ctx->fetched_n;
@@ -1455,11 +1461,12 @@ inspect(ngx_http_request_t *r)
         }
         tf_tx_add_time(ctx->tx, spent);
         tf_tx_limit_time(ctx->tx, conf->time_limit);
-        if (verified && !ctx->verified) {
-            ctx->verified = 1;
+        if (verified || claimed || agent.len) {
+            ctx->verified = verified;
+            ctx->claimed = claimed;
             ctx->agent = agent;
             ctx->agent_kind = kind;
-            ngx_str_set(&word, "verified");
+            word = results[verified ? 0 : claimed ? 1 : 2];
             tf_tx_set(ctx->tx, "agent", str(word));
             tf_tx_set(ctx->tx, "agent_id", str(agent));
             tf_tx_set(ctx->tx, "agent_kind", str(kind));
@@ -1479,10 +1486,10 @@ inspect(ngx_http_request_t *r)
     /* These depend on the location, and a redirect can lead to a stricter one. */
     if (ctx->conf != conf || ctx->uri.len != r->uri.len || ctx->uri.data != r->uri.data) {
         rc = check_client(r, conf, ctx);
+        if (ctx->timed) {
+            tf_tx_measure(ctx->tx, 0);
+        }
         if (rc != NGX_DECLINED) {
-            if (ctx->timed) {
-                tf_tx_measure(ctx->tx, 0);
-            }
             return rc;
         }
     }
@@ -2546,14 +2553,13 @@ metrics_handler(ngx_http_request_t *r)
     size_t            size = 8192;
     ngx_int_t         rc;
     metrics_t        *m = metrics(r);
-    ngx_uint_t        i, a, sum, zones = 0;
+    ngx_uint_t        i, a, sum, used = 0, zones = 0;
     ngx_shm_zone_t   *z;
     tracker_sh_t     *sh;
     ngx_list_part_t  *part;
     ngx_http_complex_value_t  cv;
     static ngx_str_t  type = ngx_string("text/plain; version=0.0.4");
     static const char *const  names[] = { "clients gauge", "evicted_total counter", "holds_total counter" };
-    static const char *const  results[] = { "verified", "claimed", "invalid" };
     static const char *const  unread[] = { "request_rest", "response_rest", "response_compressed" };
 
     if (!(r->method & (NGX_HTTP_GET|NGX_HTTP_HEAD))) {
@@ -2565,8 +2571,9 @@ metrics_handler(ngx_http_request_t *r)
     }
 
     for (i = 0; i < RULES; i++) {
-        size += m->rules[i].id ? sizeof("tripfuse_rule_hits_total{rule=\"\"} \n") + 2 * NGX_INT_T_LEN : 0;
+        used += (m->rules[i].id != 0);
     }
+    size += used * (sizeof("tripfuse_rule_hits_total{rule=\"\"} \n") + 2 * NGX_INT_T_LEN);
     part = (ngx_list_part_t *) &ngx_cycle->shared_memory.part;
     for ( ; part; part = part->next) {
         z = part->elts;
@@ -2610,7 +2617,7 @@ metrics_handler(ngx_http_request_t *r)
 
     p = ngx_slprintf(p, last, "# HELP tripfuse_agents_total Requests from agents that proved, claimed or faked who they are.\n# TYPE tripfuse_agents_total counter\n");
     for (i = 0; i < 3; i++) {
-        p = ngx_slprintf(p, last, "tripfuse_agents_total{result=\"%s\"} %uA\n", results[i], m->agents[i]);
+        p = ngx_slprintf(p, last, "tripfuse_agents_total{result=\"%V\"} %uA\n", &results[i], m->agents[i]);
     }
     p = ngx_slprintf(p, last, "# HELP tripfuse_not_inspected_total Bodies that passed unread, or only in part.\n# TYPE tripfuse_not_inspected_total counter\n");
     for (i = 0; i < UNREADS; i++) {
@@ -2618,8 +2625,9 @@ metrics_handler(ngx_http_request_t *r)
     }
 
     p = ngx_slprintf(p, last, "# HELP tripfuse_rule_hits_total Matches of rules that log.\n# TYPE tripfuse_rule_hits_total counter\n");
-    for (i = 0; i < RULES; i++) {
+    for (i = 0; i < RULES && used; i++) {
         if (m->rules[i].id) {
+            used--;    /* more may have come since */
             p = ngx_slprintf(p, last, "tripfuse_rule_hits_total{rule=\"%uA\"} %uA\n", m->rules[i].id, m->rules[i].hits);
         }
     }

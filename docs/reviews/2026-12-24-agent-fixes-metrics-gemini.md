@@ -13,6 +13,7 @@
 | 2 | High | A client refused by the deny list was reported as the agent that the proxy's address had proved, and was not counted as probing | Fixed, `test_refused_address_does_not_inherit_from_the_proxy` |
 | 3 | Medium | Where the engine is off, the log still named the agent seen before the address changed | Fixed, `test_early_look_does_not_show_up_in_the_log_of_another_address` |
 | 4 | Medium | "Held" and "denied" of the proxy's address were reported for the client behind it | Fixed, `test_reasons_that_concern_an_address_stay_with_it` |
+| 4b | Medium | A result other than "verified" was lost where the next location has no list of agents | Missed at first, then fixed, `test_result_is_kept_where_there_is_no_list_of_agents` |
 | 5 | Medium | The error page for a part of a decoy file that does not exist led to the file being sent again | Fixed, `test_error_page_for_a_part_that_does_not_exist`. Only with `recursive_error_pages`; with a page in detection mode the event was wrong |
 
 Nothing found in reading the body twice, in contexts left behind for the clean-up, and in strings used after they were freed.
