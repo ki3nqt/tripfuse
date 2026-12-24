@@ -91,7 +91,7 @@ typedef struct {
     ngx_msec_t      time_limit;  /* 0 for none */
     ngx_uint_t      pqc;
     ngx_array_t    *decoys;      /* ngx_str_t */
-    ngx_array_t    *decoy_files; /* ngx_keyval_t: path, file */
+    ngx_array_t    *decoy_files; /* ngx_keyval_t: path or "rule ID", file */
     ngx_str_t       decoy_secret;
     ngx_uint_t      decoy_use;   /* what follows when a planted value comes back */
     tf_decoys      *planted;
@@ -195,6 +195,7 @@ static char *set_source(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
 static char *set_tracker(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
 static char *set_decoy(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
 static char *set_decoy_file(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
+static char *set_decoy_answer(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
 static char *set_agents(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
 static char *set_list(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
 static char *set_zone(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
@@ -246,6 +247,8 @@ static ngx_command_t  commands[] = {
       NGX_HTTP_LOC_CONF_OFFSET, 0, NULL },
     { ngx_string("tripfuse_decoy_secret"), NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_CONF_TAKE1, ngx_conf_set_str_slot,
       NGX_HTTP_LOC_CONF_OFFSET, offsetof(loc_conf_t, decoy_secret), NULL },
+    { ngx_string("tripfuse_decoy_answer"), NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_CONF_TAKE2, set_decoy_answer,
+      NGX_HTTP_LOC_CONF_OFFSET, 0, NULL },
     { ngx_string("tripfuse_decoy_use"), ANYWHERE|NGX_CONF_TAKE1, ngx_conf_set_enum_slot,
       NGX_HTTP_LOC_CONF_OFFSET, offsetof(loc_conf_t, decoy_use), decoy_uses },
     { ngx_string("tripfuse_allow"), ANYWHERE|NGX_CONF_1MORE, set_list,
@@ -1373,6 +1376,61 @@ serve_decoy(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
 }
 
 
+/* An attack that seems to succeed: instead of the refusal, the client gets the
+ * file that belongs to the rule. Not if a real person can be behind it, or if
+ * the client expects that something was changed. */
+static ngx_int_t
+answer_attack(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx, ngx_int_t rc)
+{
+    size_t                    i;
+    u_char                    name[sizeof("rule ") + NGX_INT32_LEN];
+    tf_str                    s;
+    tf_file                   f;
+    uint32_t                  id;
+    ngx_table_elt_t          *h;
+    ngx_http_complex_value_t  cv;
+    static ngx_str_t          type = ngx_string("text/plain");
+
+    if (rc < NGX_HTTP_BAD_REQUEST || rc == NGX_HTTP_CLOSE || conf->planted == NULL || !ctx->blocked || ctx->reason != REASON_RULE
+        || ctx->redirect.len || !(r->method & (NGX_HTTP_GET|NGX_HTTP_HEAD)) || ctx->pass.trusted || ctx->who.verified
+        || tf_tx_from_elsewhere(ctx->pass.tx) != 0)
+    {
+        return rc;
+    }
+    s.data = name;
+    for (i = 0; /* void */ ; i++) {
+        /* The rule that refuses comes last, or not at all if it does not log. */
+        id = tf_tx_hit(ctx->pass.tx, i);
+        s.len = ngx_sprintf(name, "rule %uD", id ? id : matched_rule(ctx)) - name;
+        if (tf_decoys_find(conf->planted, s, &f)) {
+            break;
+        }
+        if (id == 0) {
+            return rc;
+        }
+    }
+
+    h = ngx_list_push(&r->headers_out.headers);
+    if (h == NULL) {
+        return rc;
+    }
+    h->hash = 1;
+    h->next = NULL;
+    ngx_str_set(&h->key, "Cache-Control");
+    ngx_str_set(&h->value, "no-store");
+
+    ctx->blocked = 0;
+    ctx->answered = 1;
+    fetch_add(r, conf->tracker, f.id);
+    ngx_log_error(NGX_LOG_WARN, r->connection->log, 0, "tripfuse: decoy sent in answer to an attack");
+
+    ngx_memzero(&cv, sizeof(cv));
+    cv.value.data = (u_char *) f.body.data;
+    cv.value.len = f.body.len;
+    return ngx_http_send_response(r, NGX_HTTP_OK, &type, &cv);
+}
+
+
 /* Holds and decoys belong to the location. After an internal redirect they are
  * looked at again, even if the rules are the same. */
 static ngx_int_t
@@ -1573,7 +1631,7 @@ inspect(ngx_http_request_t *r)
     if (fresh) {
         rc = run_phase(r, conf, ctx, 1);
         if (rc != NGX_DECLINED) {
-            return rc;
+            return answer_attack(r, conf, ctx, rc);
         }
     }
 
@@ -1631,7 +1689,7 @@ inspect(ngx_http_request_t *r)
     }
     rc = check_planted(r, conf, ctx);
     if (rc == NGX_DECLINED) {
-        rc = run_phase(r, conf, ctx, 2);
+        rc = answer_attack(r, conf, ctx, run_phase(r, conf, ctx, 2));
     }
     return (rc == NGX_DECLINED && ctx->pass.sending) ? serve_decoy(r, conf, ctx) : rc;
 }
@@ -2168,7 +2226,7 @@ plant(ngx_conf_t *cf, loc_conf_t *c)
         return NGX_CONF_OK;
     }
     if (c->decoy_secret.len == 0) {
-        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0, "tripfuse_decoy_file needs tripfuse_decoy_secret");
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0, "tripfuse_decoy_file and tripfuse_decoy_answer need tripfuse_decoy_secret");
         return NGX_CONF_ERROR;
     }
     cln = ngx_pool_cleanup_add(cf->pool, 0);
@@ -2438,15 +2496,10 @@ set_decoy(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 
 
 static char *
-set_decoy_file(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+add_decoy_file(ngx_conf_t *cf, loc_conf_t *c, ngx_str_t *key, ngx_str_t *file)
 {
-    ngx_str_t     *value = cf->args->elts;
-    loc_conf_t    *c = conf;
     ngx_keyval_t  *f;
 
-    if (value[1].len < 2 || value[1].data[0] != '/') {
-        return "needs a path that starts with /";
-    }
     if (c->decoy_files == NULL) {
         c->decoy_files = ngx_array_create(cf->pool, 4, sizeof(ngx_keyval_t));
         if (c->decoy_files == NULL) {
@@ -2457,9 +2510,41 @@ set_decoy_file(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     if (f == NULL) {
         return NGX_CONF_ERROR;
     }
-    f->key = value[1];
-    f->value = value[2];
+    f->key = *key;
+    f->value = *file;
     return ngx_conf_full_name(cf->cycle, &f->value, 1) == NGX_OK ? NGX_CONF_OK : NGX_CONF_ERROR;
+}
+
+
+static char *
+set_decoy_file(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_str_t  *value = cf->args->elts;
+
+    if (value[1].len < 2 || value[1].data[0] != '/') {
+        return "needs a path that starts with /";
+    }
+    return add_decoy_file(cf, conf, &value[1], &value[2]);
+}
+
+
+/* Kept with the files, under a name that no path can have. */
+static char *
+set_decoy_answer(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_int_t   id;
+    ngx_str_t   key, *value = cf->args->elts;
+
+    id = ngx_atoi(value[1].data, value[1].len);
+    if (id < 1 || id > NGX_MAX_INT32_VALUE) {
+        return "needs the number of a rule";
+    }
+    key.data = ngx_pcalloc(cf->pool, sizeof("rule ") + NGX_INT_T_LEN);
+    if (key.data == NULL) {
+        return NGX_CONF_ERROR;
+    }
+    key.len = ngx_sprintf(key.data, "rule %i", id) - key.data;
+    return add_decoy_file(cf, conf, &key, &value[2]);
 }
 
 

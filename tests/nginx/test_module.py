@@ -1068,6 +1068,44 @@ class DecoyFiles(Base):
             self.as_client("192.0.2.9", f"/missing/{i}?k={key}")
         self.assertEqual(self.as_client("192.0.2.9"), "403")
 
+    def test_an_attack_that_seems_to_succeed(self):
+        (self.dir / "passwd").write_text("root:x:0:0:root:/root:/bin/bash\napp:x:1000:1000::/srv/{{HOME:16:hex}}/shop:/bin/sh\n")
+        agents = {"agents": [{"kind": "assistant", "names": ["HelpBot"], "networks": ["192.0.2.50/32"]}]}
+        (self.dir / "agents.json").write_text(json.dumps(agents))
+        self.HTTP = self.HTTP + " tripfuse_decoy_answer 60 passwd; tripfuse_decoy_answer 62 env;"
+        # 60 only counts, as in the CRS, and 63 refuses.
+        rules = BASE + ('SecRule ARGS "@contains etc/passwd" "id:60,phase:2,pass,log,setvar:tx.n=+5"\n'
+                        'SecRule ARGS|REQUEST_HEADERS:X-File "@rx /shop/\\.env$" "id:62,phase:1,deny,nolog,status:410"\nSecRule TX:n "@ge 5" "id:63,phase:2,deny"\n')
+        self.begin(where=self.WATCH + " tripfuse_agents agents.json; tripfuse_allow 192.0.2.60;", rules=rules)
+        attack = "/view?file=../../../etc/passwd"
+        self.assertEqual(self.as_client("192.0.2.1", attack), "200")
+        home = re.search(r"/srv/(\w{16})/shop", self.body().decode())[1]
+        out = self.curl(attack, "-i", "-H", "X-Real-IP: 192.0.2.2", code=False)
+        self.assertRegex(out, r"(?s)^HTTP/1.1 200 .*Content-Type: text/plain\r?\n.*Cache-Control: no-store")
+        self.assertNotRegex(out, "ETag|Last-Modified|Accept-Ranges")
+        self.assertEqual([(e["action"], e["reason"], e["status"]) for e in self.events()], [("answered", "rule", 200)] * 2)
+        # The next step of the same attack says who read the first answer.
+        self.assertEqual(self.as_client("192.0.2.9", f"/view?file=../../srv/{home}/shop/.env"), "200")
+        key = dict(re.findall(r"(\w+)=(\w+)", self.body().decode()))["API_KEY"]
+        used = self.events()[-1]
+        self.assertEqual((used["action"], used["planted"], sorted(f["client"] for f in used["fetched_by"])), ("answered", ["HOME"], ["192.0.2.1", "192.0.2.2"]))
+        self.assertEqual({f["path"] for f in used["fetched_by"]}, {"rule 60"})
+        self.as_client("192.0.2.10", "/", "-H", f"X-Api-Key: {key}")
+        self.assertEqual([(f["client"], f["path"]) for f in self.events()[-1]["fetched_by"]], [("192.0.2.9", "rule 62")])
+        # Everything else is refused as before.
+        for args in ((attack, "-d", "a=1"), ("/view?file=attack",), (attack, "-H", "Sec-Fetch-Site: cross-site"), (attack, "-H", "Origin: https://elsewhere.test")):
+            self.assertEqual(self.as_client("192.0.2.3", *args), "403", args)
+        self.assertEqual(self.as_client("192.0.2.50", attack, "-A", "HelpBot"), "403")
+        self.assertEqual(self.as_client("192.0.2.60", attack), "403")
+        self.assertEqual(self.as_client("192.0.2.4", "/rule%2060"), "200")
+        self.assertNotIn(b"root", self.body())
+        self.assertFalse([p for p, _ in Backend.seen if "etc" in p])
+
+    def test_no_answers_to_attacks_in_detection_mode(self):
+        self.HTTP = self.HTTP + " tripfuse_decoy_answer 10 env;"
+        self.begin(where=self.WHERE.replace("on", "detect", 1))
+        self.assertEqual((self.as_client("192.0.2.1", "/?a=attack"), self.body()), ("200", b"ok"))
+
     def test_every_way_to_send_it_is_noticed(self):
         self.begin()
         key = self.fetch()["DB_PASSWORD"]
@@ -1188,10 +1226,11 @@ class DecoyFiles(Base):
         (self.dir / "weak").write_text("s")
         (self.dir / "plain").write_text("nothing planted")
         (self.dir / "good").write_text("{{A:20}}")
-        for text, why in (("tripfuse_decoy_file /a good;", "needs tripfuse_decoy_secret"), ("tripfuse_decoy_secret weak; tripfuse_decoy_file /a good;", "at least 32"),
+        for text, why in (("tripfuse_decoy_file /a good;", "need tripfuse_decoy_secret"), ("tripfuse_decoy_secret weak; tripfuse_decoy_file /a good;", "at least 32"),
                           ("tripfuse_decoy_secret s; tripfuse_decoy_file /a plain;", "NAME:LENGTH"), ("tripfuse_decoy_secret s; tripfuse_decoy_file /a nosuch;", "nosuch"),
                           ("tripfuse_decoy_secret s; tripfuse_decoy_file /a good; tripfuse_decoy_file /a good;", "twice"),
-                          ("tripfuse_decoy_secret s; tripfuse_decoy_file /a good; tripfuse_decoy /a;", "tripfuse_decoy and")):
+                          ("tripfuse_decoy_secret s; tripfuse_decoy_file /a good; tripfuse_decoy /a;", "tripfuse_decoy and"),
+                          ("tripfuse_decoy_secret s; tripfuse_decoy_answer x good;", "number of a rule"), ("tripfuse_decoy_secret s; tripfuse_decoy_answer 1 good; tripfuse_decoy_answer 1 good;", "twice")):
             r = self.start(server=text, check=False)
             self.assertNotEqual(r.returncode, 0, text)
             self.assertIn(why, r.stderr)

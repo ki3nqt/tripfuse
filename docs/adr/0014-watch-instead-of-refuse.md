@@ -29,7 +29,11 @@ Two measurements against the module as it was:
 - With `watch`, a request with a planted value counts for the tracker like any other. Otherwise the value would buy the right to probe.
 - A held client can read decoy files.
 
+- `tripfuse_decoy_answer RULE FILE`: a refused attack gets a file instead of a 403. Published work found that language models pass by decoys that lie beside a real weakness, and take a planted key that lies where the weakness was ([arXiv 2611.19295](https://arxiv.org/abs/2611.19295), one target, small models). An answer to an attack always lies on the path. The reviewer named the limits: only `GET` and `HEAD`, a fixed type of content, no caching, nobody who has proved to be harmless.
+
 ## Consequences
+
+- A scanner that is not hostile reports weaknesses that do not exist, unless it is on the allow list.
 
 - A person who is held and sees that one path still answers can guess what the file is. We accept that: a program does not look, and holds end or are avoided by another address.
 - Requests of a watched client are all logged. Many people behind one address can make that much.

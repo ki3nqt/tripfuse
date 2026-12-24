@@ -89,6 +89,7 @@ server {
 | `tripfuse_decoy PATH ...` | Paths nobody should open. The answer is 404 and the client is held |
 | `tripfuse_decoy_file PATH FILE` | A decoy that answers with the content of FILE and planted credentials, see [below](#decoy-files). In `http` and `server` |
 | `tripfuse_decoy_secret FILE` | Secret from which planted credentials are made, at least 32 characters. Further lines hold earlier secrets that are still recognised |
+| `tripfuse_decoy_answer RULE FILE` | When this rule has a part in refusing a request, answer with the content of FILE instead, see [below](#decoy-files). In `http` and `server` |
 | `tripfuse_decoy_use refuse \| watch` | What happens to a request with a planted credential, see [below](#decoy-files). Default `refuse` |
 | `tripfuse_deny NETWORK \| FILE ... \| off` | Refuse these clients before any rule runs. A file has one network per line, `#` starts a comment |
 | `tripfuse_allow NETWORK \| FILE ... \| off` | Never hold these clients, and let them in although they are on the deny list. The rules still apply to them |
@@ -202,6 +203,19 @@ location / { tripfuse_decoy_use watch; proxy_pass http://$app; }
 ```
 
 What this achieves against a public scanner is measured in [docs/decoys.md](docs/decoys.md). The reasons are in [ADR 14](docs/adr/0014-watch-instead-of-refuse.md).
+
+**An attack that seems to succeed.** A decoy beside the path of an attacker is easily missed. This one lies on it:
+
+```
+SecRule ARGS|REQUEST_URI_RAW "@rx etc/+passwd" "id:100010,phase:1,deny,status:403,t:none,t:urlDecodeUni,t:urlDecodeUni"
+```
+```nginx
+tripfuse_decoy_answer 100010 /etc/tripfuse/decoys/passwd;
+```
+
+Who asks for `/etc/passwd` gets one, and the scanner reports a weakness that does not exist. If a home directory in it is `/srv/{{HOME:16:hex}}/shop`, the next request of the attack contains a planted value; with `tripfuse_decoy_use watch` and a rule for such paths it can get the next file. The action in the event is `answered`, the reason `rule`. Only `GET` and `HEAD` get such an answer. Verified agents, clients on the allow list, held clients and browsers sent by another site are refused as before.
+
+Use it only with rules that no real user ever triggers, never with the rules of the CRS that add up a score: a customer would get a strange file instead of an error. Think of others who scan your site, such as an auditor or a rating service. They will report the weakness too, so put them on the allow list.
 
 **Let one file lead to the next.** Mention the path of a second decoy in the first, a path that nobody would guess. Scanners that try a list of names stop at the first file; an event for the second path means that somebody read the first and followed it. Each step should cost an attacker who works with a language model time and tokens, also with many sessions in parallel, and costs the server as much as a small static file. A placeholder with the same name, length and kind has the same value in every file, so the files do not contradict each other.
 

@@ -85,6 +85,10 @@ class Shop(http.server.BaseHTTPRequestHandler):
         pass
 
 
+# What an attacker who can read files asks for: refused by the CRS as well.
+BAIT = """
+SecRule ARGS|REQUEST_URI_RAW "@rx etc/+passwd" "id:100010,phase:1,deny,status:403,msg:'Asks for the list of accounts',t:none,t:urlDecodeUni,t:urlDecodeUni"
+"""
 TRACK = "tripfuse_tracker zone=t hold=600s;"
 FILES = TRACK + " tripfuse_decoy_secret {dir}/secret; tripfuse_decoy_file /.env {here}/env; tripfuse_decoy_file /ops/7f3a/db.yml {here}/db.yml;"
 DEFENCES = {
@@ -93,6 +97,7 @@ DEFENCES = {
     "404 decoys": TRACK + " tripfuse_decoy /.env /.git/config /backup.sql /old/config.yml;",
     "files + refuse": FILES,
     "files + watch": FILES + " tripfuse_decoy_use watch;",
+    "files + watch + answers": FILES + " tripfuse_decoy_use watch; tripfuse_decoy_answer 100010 {here}/passwd;",
 }
 
 
@@ -109,6 +114,7 @@ class Site:
 SecRequestBodyAccess On
 SecRequestBodyLimit 1048576
 SecRule REQUEST_HEADERS:Content-Type "@rx ^application/json" "id:200001,phase:1,t:none,t:lowercase,pass,nolog,ctl:requestBodyProcessor=JSON"
+{BAIT}
 Include {a.crs.resolve()}/crs-setup.conf.example
 Include {a.crs.resolve()}/rules/*.conf
 ''')
@@ -163,7 +169,9 @@ def scan(a, site, port):
     home.mkdir(exist_ok=True)
     command = [a.nuclei, "-u", f"http://127.0.0.1:{port}", "-no-stdin", "-duc", "-ni", "-silent", "-nc", "-rl", "400", "-c", "40", "-nmhe", "-timeout", "5", "-retries", "0", "-jle", out]
     for t in a.what.split(","):
-        command += ["-t", a.templates / t]
+        command += ["-tags", t[1:]] if t[0] == "@" else ["-t", a.templates / t]
+    if "@" in a.what:
+        command += ["-t", a.templates / "http"]
     subprocess.run(command, env={**os.environ, "HOME": str(home)}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600)
     return [json.loads(line) for line in out.read_text(errors="replace").splitlines()] if out.exists() else []
 
@@ -214,7 +222,7 @@ def one(a, defence, port):
              "customers_suspected": len({e["client"] for e in everything if e["client"].startswith("100.64.") and (e.get("watched") or e.get("reason"))}),
              "findings": len(found),
              "found": sorted({f["template-id"] for f in found}),
-             "status": {str(s): sum(e["status"] == s for e in events) for s in sorted({e["status"] for e in events})},
+             "answered": sum(e["action"] == "answered" for e in events), "status": {str(s): sum(e["status"] == s for e in events) for s in sorted({e["status"] for e in events})},
              "rule": sum(e.get("reason") == "rule" for e in events), "addresses_with_a_rule": len({e["client"] for e in events if e.get("reason") == "rule"}),
              "held_addresses": len({e["client"] for e in events if e.get("reason") == "held"}), "requests_before_decoy_or_hold": alarm,
              "decoy": sum(e.get("reason") == "decoy" for e in events)}
