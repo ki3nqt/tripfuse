@@ -61,6 +61,12 @@ auto/configure --with-compat --with-http_ssl_module --with-http_v2_module --add-
 make modules          # objs/ngx_http_tripfuse_module.so
 ```
 
+Or build the official nginx image with the module in it. nginx loads the module once `nginx.conf` says so:
+
+```bash
+docker build --build-arg NGINX=1.30.9 -t tripfuse .
+```
+
 The module must be built from the same nginx version as the server that loads it. Coming from an earlier version, read [docs/upgrading.md](docs/upgrading.md).
 
 ## Use
