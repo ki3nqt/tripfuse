@@ -36,4 +36,4 @@
 | [11. Decoy files with planted credentials, the same for every client](adr/0011-decoy-files.md) | Accepted |
 | [12. Keep what an agent proves apart from what it claims](adr/0012-kinds-of-agents.md) | Accepted |
 | [13. No delays; decoy files that lead to each other instead](adr/0013-no-delays.md) | Proposed |
-| [14. Watch a client that uses a planted credential; bait for held clients](adr/0014-watch-instead-of-refuse.md) | Proposed |
+| [14. Watch a client that uses a planted credential; bait for held clients](adr/0014-watch-instead-of-refuse.md) | Accepted |

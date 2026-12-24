@@ -202,7 +202,7 @@ map $tripfuse_decoy_key $app { default shop; API_KEY shop_copy; }   # both are u
 location / { tripfuse_decoy_use watch; proxy_pass http://$app; }
 ```
 
-Decoys are not the first to notice a scan: the CRS objects to one of its first requests. What they add is to say who read the file and that its content is being used, also from an address that never scanned. In tests with a public scanner every use was noticed and named a reader, and with `watch` no planted value could be told from a wrong one. [docs/decoys.md](docs/decoys.md) has the method, and what it does not show. The reasons are in [ADR 14](docs/adr/0014-watch-instead-of-refuse.md).
+Decoys are not the first to notice a scan: the CRS objects to one of its first requests. What they add is to say who read the file and that its content is being used, also from an address that never scanned. In tests with a public scanner every use was noticed and named a reader, and with `watch` no planted value could be told from a wrong one. [docs/decoys.md](docs/decoys.md) has the method, and what it does not show. When to use which, and why, is in [ADR 14](docs/adr/0014-watch-instead-of-refuse.md#which-one-to-use).
 
 **An attack that seems to succeed.** A decoy beside the path of an attacker is easily missed. This one lies on it:
 

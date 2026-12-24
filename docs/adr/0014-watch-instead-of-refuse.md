@@ -1,6 +1,6 @@
 # 14. Watch a client that uses a planted credential; bait for held clients
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-24
 - Proposed by: Claude Opus 5.6 and Gemini 4 Neon
 - Adds to: [ADR 11](0011-decoy-files.md)
@@ -23,13 +23,34 @@ Two measurements against the module as it was:
 
 ## Decision
 
-- `tripfuse_decoy_use refuse | watch`. The default stays `refuse`, in line with [ADR 8](0008-fail-closed.md). The reviewer recommends `watch` as the default.
+- `tripfuse_decoy_use refuse | watch`. The default stays `refuse`, in line with [ADR 8](0008-fail-closed.md): it has to be safe where nobody reads the events. The reviewer recommended `watch`; the owner decided for `refuse`. See [below](#which-one-to-use).
 - `$tripfuse_decoy_key` for the fourth option, which needs nothing else in the module.
 - Only a value in a header that no link can set gets a client watched, the same rule as for holds.
 - With `watch`, a request with a planted value counts for the tracker like any other. Otherwise the value would buy the right to probe.
 - A held client can read decoy files.
 
 - `tripfuse_decoy_answer RULE FILE`: a refused attack gets a file instead of a 403. Published work found that language models pass by decoys that lie beside a real weakness, and take a planted key that lies where the weakness was ([arXiv 2611.19295](https://arxiv.org/abs/2611.19295), one target, small models). An answer to an attack always lies on the path. The reviewer named the limits: only `GET` and `HEAD`, a fixed type of content, no caching, nobody who has proved to be harmless.
+
+## Which one to use
+
+| Situation | `refuse` | `watch` |
+|---|---|---|
+| A simple program that keeps its address | Locked out | Goes on, and is reported |
+| An attacker who changes the address when answers differ | Not stopped, and lost from sight | Not stopped, and still in sight |
+| An attacker who changes the address at every step | Each use is refused | Each use is reported, the other steps are not |
+| Others behind the same address | Locked out for the time in `hold=` | Not affected, but their requests are logged |
+| Nobody reads the events | Still does something | Close to useless |
+| The application | Never sees the planted value | Sees it, and may count a failed login |
+
+Use `watch` if all of this is true:
+
+1. The events reach a system that raises an alarm for `decoy_credential` and `watched`.
+2. Somebody, or something, can end a session or block a client within minutes.
+3. No decoy file names a real account, which the application could lock.
+
+Do not use both for one API: two places with different answers show again which credential is planted.
+
+The advantage of `watch` was measured with a script of ours, not with real attackers. Look at the default again when there are events from a real site.
 
 ## Consequences
 
