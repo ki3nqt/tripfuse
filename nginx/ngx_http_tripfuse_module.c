@@ -52,8 +52,8 @@ enum { REQUEST_REST, RESPONSE_REST, RESPONSE_COMPRESSED, UNREADS };
 typedef struct {
     ngx_atomic_t     requests[ACTIONS][REASONS];
     ngx_atomic_t     took[RANGES + 1];
-    ngx_atomic_t     took_sum;            /* microseconds */
-    ngx_atomic_t     took_wraps;          /* of the sum, where it has 32 bits */
+    ngx_atomic_t     took_sum;            /* microseconds; with 32 bits it starts anew after 72 minutes,
+                                             which Prometheus takes for a restart */
     ngx_atomic_t     errors;
     ngx_atomic_t     other_rules;
     ngx_atomic_t     agents[3];           /* verified, claimed, invalid */
@@ -355,9 +355,7 @@ count_request(ngx_http_request_t *r, ctx_t *ctx)
         us = tf_tx_time_spent(ctx->pass.tx) / 1000;
         for (i = 0; i < RANGES && us > ranges[i]; i++) { /* void */ }
         (void) ngx_atomic_fetch_add(&m->took[i], 1);
-        if ((ngx_atomic_uint_t) ngx_atomic_fetch_add(&m->took_sum, (ngx_atomic_int_t) us) > (ngx_atomic_uint_t) -1 - us) {
-            (void) ngx_atomic_fetch_add(&m->took_wraps, 1);
-        }
+        (void) ngx_atomic_fetch_add(&m->took_sum, (ngx_atomic_int_t) us);
     }
 }
 
@@ -1430,8 +1428,17 @@ inspect(ngx_http_request_t *r)
         return NGX_DECLINED;
     }
 
+    if (ctx && !ctx->answered && ctx->who.addr.len && !same_addr(r, ctx)) {
+        /* Also where nothing is inspected: the log, the counters and the
+         * tracker would say of the client what is known of its proxy. */
+        forget_addr(ctx);
+        ctx->pass.trusted = 0;
+    }
     if (conf->mode == MODE_OFF || conf->rules == NULL || (ctx && ctx->answered)) {
         /* Off, or the error page for a part of a decoy file that does not exist. */
+        if (ctx && !ctx->pass.begun && !ctx->answered) {
+            discard(ctx);
+        }
         return NGX_DECLINED;
     }
 
@@ -1442,10 +1449,7 @@ inspect(ngx_http_request_t *r)
         discard(ctx);
     }
 
-    moved = (ctx->who.addr.len && !same_addr(r, ctx));
-    if (moved) {
-        forget_addr(ctx);
-    }
+    moved = (ctx->pass.begun && !same_addr(r, ctx));
     trusted = ctx->pass.trusted;
     if (ctx->pass.conf != conf || moved) {
         if (on_lists(r, conf, &trusted)) {
@@ -1933,7 +1937,7 @@ variable(ngx_http_request_t *r, ngx_http_variable_value_t *v, uintptr_t data)
             }
         }
     }
-    if (ctx == NULL || (!ctx->blocked && (ctx->pass.tx == NULL
+    if (ctx == NULL || (!ctx->blocked && (ctx->pass.tx == NULL || (!ctx->pass.begun && !same_addr(r, ctx))
                                           || (!ctx->pass.begun && data != VAR_AGENT && data != VAR_KIND && data != VAR_CLAIM))))
     {
         v->not_found = 1;
@@ -2598,9 +2602,6 @@ metrics_handler(ngx_http_request_t *r)
     }
     sum += m->took[RANGES];
     us = m->took_sum;
-#if (NGX_PTR_SIZE == 4)
-    us += (uint64_t) m->took_wraps << 32;
-#endif
     p = ngx_slprintf(p, last, "tripfuse_inspection_seconds_bucket{le=\"+Inf\"} %ui\ntripfuse_inspection_seconds_sum %uL.%06uL\n"
                      "tripfuse_inspection_seconds_count %ui\n", sum, us / 1000000, us % 1000000, sum);
 

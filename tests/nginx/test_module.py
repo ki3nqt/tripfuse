@@ -1220,6 +1220,35 @@ class Metrics(Base):
         self.assertEqual([m[f'tripfuse_agents_total{{result="{k}"}}'] for k in ("verified", "claimed", "invalid")], [1, 0, 2])
         self.assertEqual([m[f'tripfuse_not_inspected_total{{what="{k}"}}'] for k in ("request_rest", "response_rest", "response_compressed")], [1, 1, 0])
 
+    def test_what_is_known_of_a_proxy_is_not_said_of_its_client(self):
+        """The address changes in a location where nothing is inspected."""
+        (self.dir / "agents.json").write_text(json.dumps({"agents": [{"kind": "assistant", "names": ["HelpBot"], "networks": ["127.0.0.0/8"]}]}))
+        proxy = f"proxy_pass http://127.0.0.1:{self.backend.server_port}"
+        self.start(http="tripfuse_tracker_zone t:1m; log_format e escape=none '$tripfuse_event'; log_format k '[$tripfuse_agent_kind]';",
+                   location="tripfuse_allow 127.0.0.1; tripfuse_tracker zone=t paths=3 errors=3 hold=60s; try_files /nope /off$uri;",
+                   server=self.SHOW + f"access_log {self.dir}/events.log e; "
+                   f"location /off {{ tripfuse off; set_real_ip_from 127.0.0.1; real_ip_header X-Real-IP; {proxy}/missing; }} "
+                   "location /early { tripfuse off; set_real_ip_from 127.0.0.1; real_ip_header X-Real-IP; mirror /copy; %s; } "
+                   "location = /copy { internal; log_subrequest on; access_log %s/copy.log k; %s/; } "
+                   "set $early $tripfuse_agent_kind; tripfuse on; tripfuse_rules_file rules.conf; tripfuse_agents agents.json;" % (proxy, self.dir, proxy))
+        args = ("-A", "HelpBot", "-H", "X-Real-IP: 198.51.100.9")
+        for i in range(5):
+            self.assertEqual(self.curl(f"/{i}", *args), "404")
+        last = json.loads(self.log("events.log").splitlines()[-1])
+        self.assertEqual((last["client"], last.get("agent"), last.get("agent_kind")), ("198.51.100.9", None, None))
+        m = self.metrics()
+        self.assertEqual((m['tripfuse_agents_total{result="verified"}'], m['tripfuse_tracker_holds_total{zone="t",mode="on"}']), (0, 1))
+        self.assertEqual(self.curl("/early", *args), "200")
+        self.assertEqual(self.log("copy.log"), "[-]\n")
+
+    def test_address_that_changes_on_the_way_through_a_location_that_is_off(self):
+        rules = BASE + 'SecRule REMOTE_ADDR "@ipMatch 198.51.100.9" "id:20,phase:1,deny,status:402"\n'
+        self.start(rules=rules, server="tripfuse on; tripfuse_rules_file rules.conf; recursive_error_pages on; "
+                   "location /off { tripfuse off; set_real_ip_from 127.0.0.1; real_ip_header X-Real-IP; root html; error_page 404 /last; } "
+                   f"location /last {{ proxy_pass http://127.0.0.1:{self.backend.server_port}; }}",
+                   location="try_files /nope /off/x;")
+        self.assertEqual([self.curl("/", "-H", f"X-Real-IP: 198.51.100.{n}") for n in (8, 9)], ["404", "402"])
+
     def test_a_tracker_zone_of_the_same_name_is_refused(self):
         out = self.start(http="tripfuse_tracker_zone tripfuse_metrics:1m;", server=self.SHOW, check=False)
         self.assertIn("already declared for a different use", out.stderr)
@@ -1261,6 +1290,10 @@ class Tls(Base):
         self.assertEqual(self.curl(u + "/?a=1", "-k", "--http2"), "200")
         self.assertEqual(self.curl(u + "/?a=attack", "-k", "--http2"), "403")
         self.assertEqual(self.curl(u + "/", "-k", "--http2", "-d", "a=attack"), "403")
+        # A body of unknown length: without Content-Length, and HTTP/2 has no chunks.
+        (self.dir / "body").write_text("a=attack")
+        out = subprocess.run(f"cat {self.dir}/body | curl -s -k --http2 -o /dev/null -w '%{{http_code}}' -X POST -H 'Content-Type: application/x-www-form-urlencoded' -T - {u}/", shell=True, capture_output=True, text=True)
+        self.assertEqual(out.stdout, "403")
 
 
 class Operations(Base):
