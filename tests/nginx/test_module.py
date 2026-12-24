@@ -698,6 +698,44 @@ SecRule TX:agent_id "@streq https://agent.test" "id:41,phase:1,pass,nolog,setvar
         self.assertEqual(away("198.51.100.8", "/t"), "404")
         self.assertEqual([away(ip, "/a", "-d", "n=2") for ip in ("198.51.100.8", "198.51.100.7")], ["403", "200"])
 
+    def test_lists_are_asked_again_for_a_new_address(self):
+        """Back in the same location, by way of one that is off."""
+        (self.dir / "html/a").mkdir(parents=True)
+        (self.dir / "html/a/2").write_text("two")
+        self.start(server=f"""tripfuse on; tripfuse_rules_file rules.conf; tripfuse_deny 198.51.100.0/24; root html;
+                       location /a {{ try_files $uri /b; }} location /b {{ tripfuse off; {self.REAL_IP} try_files /nope /a/2; }}""", location="")
+        self.assertEqual([self.curl("/a/1", "-H", f"X-Real-IP: {ip}") for ip in ("192.0.2.1", "198.51.100.9")], ["200", "403"])
+
+    def test_refused_address_does_not_inherit_from_the_proxy(self):
+        (self.dir / "agents.json").write_text(json.dumps({"agents": self.LOCAL}))
+        self.start(http=Events.HTTP.format(dir=self.dir).replace(self.REAL_IP, ""), location="",
+                   server=f"""tripfuse on; tripfuse_rules_file rules.conf; tripfuse_agents agents.json; tripfuse_tracker zone=t paths=2 errors=2 hits=9 hold=60s;
+                       location /a {{ tripfuse_allow 127.0.0.1; try_files /nope /in/x; }}
+                       location /in/ {{ {self.REAL_IP} tripfuse_deny 203.0.113.0/24; proxy_pass http://127.0.0.1:{self.backend.server_port}; }}""")
+        for i in range(3):
+            self.assertEqual(self.curl(f"/a{i}", "-A", "HelpBot", "-H", "X-Real-IP: 203.0.113.5"), "403")
+        event = Events.events(self)[0]
+        self.assertEqual((event["client"], event.get("agent"), event.get("agent_kind"), event["agent_claim"]), ("203.0.113.5", None, None, "assistant"))
+        self.assertIn("machine-like probing", self.log())
+
+    def test_early_look_does_not_show_up_in_the_log_of_another_address(self):
+        (self.dir / "agents.json").write_text(json.dumps({"agents": self.LOCAL}))
+        self.start(http=f"log_format k '$remote_addr $tripfuse_agent_kind'; access_log {self.dir}/kinds.log k;", location="",
+                   server=f"""tripfuse on; tripfuse_rules_file rules.conf; tripfuse_agents agents.json; set $early $tripfuse_agent_kind;
+                       location /off {{ tripfuse off; {self.REAL_IP} proxy_pass http://127.0.0.1:{self.backend.server_port}; }}""")
+        self.assertEqual(self.curl("/off", "-A", "HelpBot", "-H", "X-Real-IP: 198.51.100.9"), "200")
+        self.assertEqual(self.log("kinds.log"), "198.51.100.9 -\n")
+
+    def test_reasons_that_concern_an_address_stay_with_it(self):
+        self.start(http=Events.HTTP.format(dir=self.dir).replace(self.REAL_IP, ""), location="",
+                   server=f"""tripfuse on; tripfuse_rules_file rules.conf;
+                       location /a {{ tripfuse detect; tripfuse_deny 127.0.0.1; try_files /nope /in/x; }}
+                       location /in/ {{ {self.REAL_IP} proxy_pass http://127.0.0.1:{self.backend.server_port}; }}""")
+        self.assertEqual(self.curl("/a", "-H", "X-Real-IP: 198.51.100.7"), "200")
+        self.assertEqual(Events.events(self), [])
+        self.assertEqual(self.curl("/a"), "200")
+        self.assertEqual([e["reason"] for e in Events.events(self)], ["denied"])
+
     def test_kind_is_kept_where_there_is_no_list_of_agents(self):
         (self.dir / "agents.json").write_text(json.dumps({"agents": self.LOCAL}))
         (self.dir / "other.conf").write_text('SecRuleEngine On\nSecRule TX:agent_kind|TX:agent_claim "@streq assistant" "id:1,phase:1,pass,setvar:tx.n=+1"\n'
@@ -907,6 +945,21 @@ class DecoyFiles(Base):
         time.sleep(3.1)
         self.assertEqual(self.as_client("192.0.2.9"), "200")
 
+    def test_error_page_for_a_part_that_does_not_exist(self):
+        (self.dir / "html").mkdir()
+        (self.dir / "html/part").write_text("no such part")
+        own = "tripfuse_rules_file rules.conf; "
+        for where in ("recursive_error_pages on; error_page 416 @range; location @range { tripfuse on; %s try_files /part =500; }" % own,
+                      "error_page 416 /part; location = /part { tripfuse detect; %s }" % own):
+            with self.subTest(where):
+                (self.dir / "error.log").write_text("")
+                self.begin(server="root html; " + where)
+                self.assertEqual(self.as_client("192.0.2.1", "/.env", "-r", "9999-"), "416")
+                self.assertEqual(self.body(), b"no such part")
+                self.assertEqual([(e["action"], e["reason"], e["status"]) for e in self.events()[-1:]], [("answered", "decoy", 416)])
+                self.assertEqual(self.log().count("decoy file sent"), 1)
+                self.stop()
+
     def test_one_file_can_lead_to_the_next(self):
         (self.dir / "next").write_text("password: {{DB_PASSWORD:24}}\ntoken: {{NEXT:32}}\n")
         (self.dir / "secret").write_text("s" * 40)
@@ -1079,11 +1132,6 @@ class Metrics(Base):
         m = self.metrics()
         self.assertEqual((m['tripfuse_rule_hits_total{rule="10"}'], m['tripfuse_rule_hits_total{rule="13"}']), (3, 1))
         self.assertEqual((m['tripfuse_tracker_clients{zone="t"}'], m['tripfuse_tracker_holds_total{zone="t",mode="on"}'], m['tripfuse_tracker_holds_total{zone="t",mode="detect"}']), (1, 1, 0))
-        # The one refused for its address never reached the engine.
-        self.assertEqual((m["tripfuse_inspection_seconds_count"], m['tripfuse_inspection_seconds_bucket{le="+Inf"}']), (8, 8))
-        buckets = [v for k, v in m.items() if "_bucket" in k]
-        self.assertEqual(buckets, sorted(buckets))
-        self.assertGreater(m["tripfuse_inspection_seconds_sum"], 0)
         self.assertEqual((self.curl("/metrics", "-I"), self.curl("/metrics", "-d", "a=1")), ("200", "405"))
 
     def test_nothing_is_lost_with_many_workers_and_a_reload(self):
@@ -1094,7 +1142,14 @@ class Metrics(Base):
         self.assertEqual([p.wait() for p in load], [0] * 3)
         time.sleep(0.3)
         self.assertEqual(self.requests(), {("passed", ""): 1200})
-        self.assertEqual(self.metrics()['tripfuse_rule_hits_total{rule="13"}'], 1200)
+        m = self.metrics()
+        self.assertEqual(m['tripfuse_rule_hits_total{rule="13"}'], 1200)
+        # One in 16, so 75, give or take six standard deviations.
+        self.assertTrue(25 <= m["tripfuse_inspection_seconds_count"] <= 125, m["tripfuse_inspection_seconds_count"])
+        buckets = [v for k, v in m.items() if "_bucket" in k]
+        self.assertEqual(buckets, sorted(buckets))
+        self.assertEqual(buckets[-1], m["tripfuse_inspection_seconds_count"])
+        self.assertGreater(m["tripfuse_inspection_seconds_sum"], 0)
 
     def test_a_redirect_counts_one_request_and_the_rules_of_both(self):
         (self.dir / "other.conf").write_text('SecRuleEngine On\nSecRule ARGS "@contains note" "id:14,phase:1,pass,log"\n')
@@ -1109,6 +1164,17 @@ class Metrics(Base):
         for _ in range(12):  # a request reports 200 at most
             self.assertEqual(self.curl("/"), "200")
         self.assertEqual(sum(v for k, v in self.metrics().items() if "rule_hits" in k), 2400)
+
+    def test_blind_spots_and_agents(self):
+        agents = [{"kind": "assistant", "names": [n], "networks": [net]} for n, net in (("HelpBot", "127.0.0.0/8"), ("FarBot", "192.0.2.0/24"))] + [{"kind": "tool", "names": ["SomeTool"]}]
+        (self.dir / "agents.json").write_text(json.dumps({"agents": agents}))
+        rules = self.RULES.replace("SecRequestBodyLimit 100000", "SecRequestBodyLimit 1000\nSecRequestBodyLimitAction ProcessPartial\nSecResponseBodyAccess On\nSecResponseBodyLimit 1000\nSecResponseBodyLimitAction ProcessPartial\nSecResponseBodyMimeType text/html")
+        self.start(rules=rules + 'SecRule RESPONSE_BODY "@contains zzzy" "id:15,phase:4,deny"\n', location=self.ON + "tripfuse_agents agents.json;", server=self.SHOW)
+        for args in (("/", "-A", "HelpBot"), ("/", "-A", "FarBot"), ("/", "-A", "FarBot"), ("/", "-A", "Firefox"), ("/", "-d", "a=" + "b" * 2000), ("/big",)):
+            self.assertEqual(self.curl(*args), "200")
+        m = self.metrics()
+        self.assertEqual([m[f'tripfuse_agents_total{{result="{k}"}}'] for k in ("verified", "claimed", "invalid")], [1, 0, 2])
+        self.assertEqual([m[f'tripfuse_not_inspected_total{{what="{k}"}}'] for k in ("request_rest", "response_rest", "response_compressed")], [1, 1, 0])
 
     def test_a_tracker_zone_of_the_same_name_is_refused(self):
         out = self.start(http="tripfuse_tracker_zone tripfuse_metrics:1m;", server=self.SHOW, check=False)

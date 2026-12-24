@@ -51,7 +51,7 @@ The same laptop, both versions side by side on one core, median of five runs:
 
 "Now" is `7e49186`. The slowest texts the fuzzer found, 100 kB each, take 59 and 69 ms since `6a3870a`, before 343 and 304 ms. A later run found a slower one: 101 ms, before 408 ms. The time grows in proportion to the length.
 
-`tripfuse_metrics` changes throughput by 0 to -1.4% with CRS, median of five runs, and by +1 to -7% with NAXSI rules, median of seven: about two microseconds for a request.
+`tripfuse_metrics` costs less than 1% with NAXSI rules, median of nine runs, and nothing that stands out from the noise with CRS (-0.7 to -3.7%, median of five on a busier machine). Timing every request instead of one in 16 took up to 11% with NAXSI rules.
 
 ## Versions
 

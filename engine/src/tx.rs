@@ -254,8 +254,14 @@ impl Tx {
     // -------------------------------------------------------------- input
 
     /// Times small requests too, which costs a few readings of the clock.
-    pub fn measure(&mut self) {
+    /// `on`: work for this request begins; otherwise the worker turns to others.
+    pub fn measure(&mut self, on: bool) {
         self.budget.exact = true;
+        if on {
+            self.budget.resume();
+        } else {
+            self.budget.pause();
+        }
     }
 
     /// Processor time for all phases together. When it is used up, a request is

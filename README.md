@@ -127,12 +127,14 @@ The answer is in the text format of Prometheus and covers all servers of this ng
 | Metric | Labels | |
 |---|---|---|
 | `tripfuse_requests_total` | `action`, `reason` | As in the [events](#events-for-other-systems). Requests in locations with `tripfuse off` are not counted |
-| `tripfuse_inspection_seconds` | `le` | Histogram of the processor time spent on the rules and the body of one request |
+| `tripfuse_inspection_seconds` | `le` | Histogram of the processor time for one request: who sends it, its body, the rules. One request in 16 is timed, picked at random, so use it for averages and quantiles and not as a count |
+| `tripfuse_not_inspected_total` | `what` | Bodies that passed unread: `request_rest` and `response_rest` beyond the limits of the rules, and `response_compressed` by the application |
+| `tripfuse_agents_total` | `result` | Requests from agents that are `verified`, `claimed` or `invalid`. If `invalid` grows, a list of networks or a key may be out of date |
 | `tripfuse_rule_hits_total` | `rule` | Matches of rules that log, at most 200 for one request |
 | `tripfuse_engine_errors_total` | | Failures of the engine itself. Any at all is worth a look |
-| `tripfuse_tracker_clients`, `_evicted_total`, `_holds_total` | `zone`, `mode` | Clients in memory, those that had to make room for others, and holds. If many are evicted, the zone is too small |
+| `tripfuse_tracker_clients`, `_evicted_total`, `_holds_total` | `zone`, `held`, `mode` | Clients in memory, those that had to make room for others, and holds. If clients that are held get evicted, the zone is too small |
 
-No label contains anything that a client sends. The counters survive a reload and begin at zero after a restart. With CRS the cost is lost in the noise; with NAXSI rules throughput drops by up to 7%, since small requests are timed as well.
+No label contains anything that a client sends, and none names a site: use the events to find out which one. The counters survive a reload and begin at zero after a restart. The cost is lost in the noise.
 
 ### Kinds of agents
 

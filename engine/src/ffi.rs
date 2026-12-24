@@ -346,9 +346,9 @@ pub unsafe extern "C" fn tf_tx_time_spent(t: *mut CTx) -> u64 {
     }
 }
 #[no_mangle]
-pub unsafe extern "C" fn tf_tx_measure(t: *mut CTx) -> c_int {
+pub unsafe extern "C" fn tf_tx_measure(t: *mut CTx, on: c_int) -> c_int {
     with(t, |t| {
-        t.tx.measure();
+        t.tx.measure(on != 0);
         OK
     })
 }
