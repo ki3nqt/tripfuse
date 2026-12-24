@@ -877,10 +877,13 @@ class Events(Base):
             self.assertEqual(self.curl(path), "200")
         self.assertEqual([(e["action"], e["reason"]) for e in self.events()], [("detected", "rule"), ("detected", "decoy"), ("detected", "held")])
 
+    # Everything these need is in the body, so no shortcut spares them the reading.
+    HEAVY = BASE.replace("100000", "5000000") + "".join(
+        f'SecRule REQUEST_BODY "@rx x[a-f]{{1,6}}x|x[a-e]{{{i}}}x" "id:{100 + i},phase:2,deny,t:none,t:lowercase"\n' for i in range(1, 31))
+
     def test_time_for_one_request_is_limited(self):
-        slow = BASE.replace("100000", "5000000") + "".join(f'SecRule REQUEST_BODY "@rx (?i)x[a-m]+{i}[^n-z]+y" "id:{100 + i},phase:2,deny,t:none,t:lowercase"\n' for i in range(60))
         where = "tripfuse MODE; tripfuse_rules_file rules.conf; tripfuse_time_limit LIMIT; proxy_pass http://127.0.0.1:%d;" % self.backend.server_port
-        self.start(http=self.HTTP.format(dir=self.dir), rules=slow, server="".join(
+        self.start(http=self.HTTP.format(dir=self.dir), rules=self.HEAVY, server="".join(
             f"location /{mode}{limit} {{ {where.replace('MODE', mode).replace('LIMIT', limit)} }}\n" for mode in ("on", "detect") for limit in ("5ms", "0")))
         (self.dir / "big").write_bytes(b"xabcdefg" * 250_000)
         big = ["-H", "Content-Type: text/plain", "-H", "Expect:", "--data-binary", f"@{self.dir}/big"]
@@ -890,12 +893,9 @@ class Events(Base):
         self.assertEqual(sorted(p for p, _ in Backend.seen), ["/detect0", "/detect5ms", "/on0", "/on5ms"])
 
     def test_time_limit_across_phases_and_redirects(self):
-        slow = BASE.replace("100000", "5000000") + "SecResponseBodyAccess On\n" + "".join(
-            f'SecRule REQUEST_BODY "@rx (?i)x[a-m]+{i}[^n-z]+y" "id:{100 + i},phase:2,deny,t:none,t:lowercase"\n' for i in range(60)) + 'SecRule RESPONSE_BODY "@contains ok" "id:90,phase:4,deny"\n'
+        slow = self.HEAVY + 'SecResponseBodyAccess On\nSecRule RESPONSE_BODY "@contains ok" "id:90,phase:4,deny"\n'
         (self.dir / "quick.conf").write_text(BASE.replace("100000", "5000000"))
-        # Everything these need is in the body, so no shortcut spares them the reading.
-        (self.dir / "heavy.conf").write_text(BASE.replace("100000", "5000000") + "".join(
-            f'SecRule REQUEST_BODY "@rx x[a-f]{{1,6}}x|x[a-e]{{{i}}}x" "id:{100 + i},phase:2,deny,t:none,t:lowercase"\n' for i in range(1, 31)))
+        (self.dir / "heavy.conf").write_text(self.HEAVY)
         proxy = "proxy_pass http://127.0.0.1:%d;" % self.backend.server_port
         self.start(http=self.HTTP.format(dir=self.dir), rules=slow, server=f"""
             location /detect {{ tripfuse detect; tripfuse_rules_file rules.conf; tripfuse_time_limit 5ms; {proxy} }}
