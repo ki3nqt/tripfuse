@@ -120,45 +120,63 @@ typedef struct {
     tf_fetch           fetches[FETCHES];   /* free if `file` is 0 */
 } tracker_sh_t;
 
+/* What is known about a request, by how long it holds. Put a new member where
+ * it dies with the thing that it describes. */
+
+/* One look at the request with one set of rules. An internal redirect to a
+ * location with other rules, or a new address of the client, starts another
+ * one, and all of this begins at zero. */
 typedef struct {
     tf_tx        *tx;
+    tf_rules     *rules;
+    ngx_uint_t    mode;
+    ngx_msec_t    time_limit;
     ngx_chain_t  *held;          /* response body held for inspection */
     ngx_chain_t **last;
     size_t        held_size;
-    ngx_str_t     agent;         /* who it is, or why that is not proved */
-    ngx_str_t     agent_kind;    /* proved */
-    ngx_str_t     agent_claim;   /* proved or claimed */
-    ngx_str_t     addr;          /* the client's when the transaction began */
-    uint32_t      rule;
-    uint32_t      earlier;       /* rule that matched before an internal redirect */
-    loc_conf_t   *conf;          /* of the last location that inspected */
-    loc_conf_t   *counted;       /* the last one that has a tracker */
-    ngx_str_t     uri;           /* last one compared with the decoys */
-    ngx_str_t     redirect;      /* Location of a refusal, until it is sent */
-    tf_rules     *rules;         /* what this transaction was started with */
-    ngx_uint_t    mode;
-    ngx_uint_t    reason;
-    tf_fetch     *fetched_by;
-    ngx_uint_t    fetched_n;
-    ngx_msec_t    time_limit;
-    unsigned      request_done:1;
-    unsigned      waiting_body:1;
+    unsigned      begun:1;       /* inspection, not only a look at the agent */
     unsigned      body_read:1;
-    unsigned      blocked:1;
+    unsigned      waiting_body:1;
+    unsigned      request_done:1;
     unsigned      headers_seen:1;
     unsigned      holding:1;
-    unsigned      begun:1;       /* inspection, not only a look at the agent */
-    unsigned      verified:1;
-    unsigned      claimed:1;
-    unsigned      decoy:1;
-    unsigned      sending:1;     /* a decoy file, if no rule objects */
-    unsigned      answered:1;    /* with one */
     unsigned      credential:1;  /* a planted value was seen */
-    unsigned      lured:1;       /* perhaps sent by way of a link */
     unsigned      late:1;        /* the time was up, and the log says so */
-    unsigned      timed:1;       /* for the metrics */
+
+    /* The rest is judged again in every location. */
+    loc_conf_t   *conf;          /* of the last location that inspected */
+    ngx_str_t     uri;           /* last one compared with the decoys */
     unsigned      trusted:1;     /* on the allow list: never held */
     unsigned      client_held:1;
+    unsigned      decoy:1;
+    unsigned      sending:1;     /* a decoy file, if no rule objects */
+} pass_t;
+
+/* What the address of the client and a list of agents say about it. */
+typedef struct {
+    ngx_str_t     addr;
+    ngx_str_t     agent;         /* who it is, or why that is not proved */
+    ngx_str_t     kind;          /* proved */
+    unsigned      verified:1;
+    unsigned      claimed:1;
+} who_t;
+
+/* The request itself. Nothing here is ever reset. */
+typedef struct {
+    pass_t        pass;
+    who_t         who;
+    ngx_str_t     agent_claim;   /* proved or claimed; from a header, whatever the address */
+    ngx_uint_t    reason;        /* the last one, also from an earlier pass */
+    uint32_t      earlier;       /* rule that matched in an earlier pass */
+    uint64_t      spent;         /* nanoseconds, in earlier passes */
+    loc_conf_t   *counted;       /* the last location that has a tracker */
+    ngx_str_t     redirect;      /* Location of a refusal, until it is sent */
+    tf_fetch     *fetched_by;
+    ngx_uint_t    fetched_n;
+    unsigned      blocked:1;
+    unsigned      answered:1;    /* with a decoy file */
+    unsigned      lured:1;       /* perhaps sent by way of a link */
+    unsigned      timed:1;       /* for the metrics */
     unsigned      pqc_log:1;
     unsigned      pqc:2;         /* 0 unknown, 1 classical, 2 post-quantum */
 } ctx_t;
@@ -259,9 +277,9 @@ matched_rule(ctx_t *ctx)
 {
     tf_verdict  v;
 
-    tf_tx_verdict(ctx->tx, 0, &v);
+    tf_tx_verdict(ctx->pass.tx, 0, &v);
     if (v.action == 0) {
-        tf_tx_verdict(ctx->tx, 1, &v);
+        tf_tx_verdict(ctx->pass.tx, 1, &v);
     }
     return v.action ? v.rule : 0;
 }
@@ -330,11 +348,11 @@ count_request(ngx_http_request_t *r, ctx_t *ctx)
         return;
     }
     (void) ngx_atomic_fetch_add(&m->requests[action_of(ctx)][reason_of(ctx)], 1);
-    if (ctx->verified || ctx->claimed || ctx->agent.len) {
-        (void) ngx_atomic_fetch_add(&m->agents[ctx->verified ? 0 : ctx->claimed ? 1 : 2], 1);
+    if (ctx->who.verified || ctx->who.claimed || ctx->who.agent.len) {
+        (void) ngx_atomic_fetch_add(&m->agents[ctx->who.verified ? 0 : ctx->who.claimed ? 1 : 2], 1);
     }
-    if (ctx->tx && ctx->timed) {
-        us = tf_tx_time_spent(ctx->tx) / 1000;
+    if (ctx->pass.tx && ctx->timed) {
+        us = tf_tx_time_spent(ctx->pass.tx) / 1000;
         for (i = 0; i < RANGES && us > ranges[i]; i++) { /* void */ }
         (void) ngx_atomic_fetch_add(&m->took[i], 1);
         if ((ngx_atomic_uint_t) ngx_atomic_fetch_add(&m->took_sum, (ngx_atomic_int_t) us) > (ngx_atomic_uint_t) -1 - us) {
@@ -515,7 +533,7 @@ tracker_check(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
     ngx_uint_t        paths = 0, errors = 0, hits = 0;
     ngx_slab_pool_t  *pool;
 
-    if (conf->tracker == NULL || conf->tracker->zone == NULL || ctx->trusted || !client_addr(r, conf, addr)) {
+    if (conf->tracker == NULL || conf->tracker->zone == NULL || ctx->pass.trusted || !client_addr(r, conf, addr)) {
         return;
     }
     pool = (ngx_slab_pool_t *) conf->tracker->zone->shm.addr;
@@ -523,7 +541,7 @@ tracker_check(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
     ngx_shmtx_lock(&pool->mutex);
     c = client_find(conf->tracker, addr, 0);
     if (c != NULL) {
-        ctx->client_held = (c->held_until > ngx_time());
+        ctx->pass.client_held = (c->held_until > ngx_time());
         if (ngx_time() - c->window_start < conf->tracker->window) {
             paths = count_paths(c);
             errors = c->errors;
@@ -532,10 +550,10 @@ tracker_check(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
     }
     ngx_shmtx_unlock(&pool->mutex);
 
-    set_number(ctx->tx, "client_held", ctx->client_held);
-    set_number(ctx->tx, "client_paths", paths);
-    set_number(ctx->tx, "client_errors", errors);
-    set_number(ctx->tx, "client_hits", hits);
+    set_number(ctx->pass.tx, "client_held", ctx->pass.client_held);
+    set_number(ctx->pass.tx, "client_paths", paths);
+    set_number(ctx->pass.tx, "client_errors", errors);
+    set_number(ctx->pass.tx, "client_hits", hits);
 }
 
 
@@ -674,7 +692,7 @@ tracker_update(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx, ngx_uint_t h
 
     /* A request refused because of a hold is not new evidence, and one that
      * somebody else can have caused is none at all. */
-    if (t == NULL || t->zone == NULL || ctx->client_held || ctx->trusted || ctx->lured || !client_addr(r, conf, addr)) {
+    if (t == NULL || t->zone == NULL || ctx->pass.client_held || ctx->pass.trusted || ctx->lured || !client_addr(r, conf, addr)) {
         return;
     }
     pool = (ngx_slab_pool_t *) t->zone->shm.addr;
@@ -694,7 +712,7 @@ tracker_update(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx, ngx_uint_t h
         c->errors = c->hits = 0;
         ngx_memzero(c->paths, sizeof(c->paths));
     }
-    if (!ctx->verified) {
+    if (!ctx->who.verified) {
         c->paths[bit / 64] |= (uint64_t) 1 << (bit % 64);
     }
     c->errors += (status >= 400);
@@ -753,8 +771,8 @@ ctx_cleanup(void *data)
 {
     ctx_t  *ctx = data;
 
-    tf_tx_free(ctx->tx);
-    ctx->tx = NULL;
+    tf_tx_free(ctx->pass.tx);
+    ctx->pass.tx = NULL;
 }
 
 
@@ -807,11 +825,10 @@ enforce(ngx_http_request_t *r, ctx_t *ctx)
 {
     tf_verdict  v;
 
-    tf_tx_verdict(ctx->tx, 0, &v);
+    tf_tx_verdict(ctx->pass.tx, 0, &v);
     ctx->blocked = 1;
     ctx->reason = REASON_RULE;
-    ctx->rule = v.rule;
-    if (v.rule == 0 && tf_tx_out_of_time(ctx->tx) == 1) {
+    if (v.rule == 0 && tf_tx_out_of_time(ctx->pass.tx) == 1) {
         ctx->reason = REASON_TIME;
     }
 
@@ -835,13 +852,13 @@ enforce(ngx_http_request_t *r, ctx_t *ctx)
 static ngx_int_t
 run_phase(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx, int phase)
 {
-    int  rc = tf_tx_phase(ctx->tx, phase);
+    int  rc = tf_tx_phase(ctx->pass.tx, phase);
 
-    if (tf_tx_out_of_time(ctx->tx) == 1) {
-        if (!ctx->late) {
-            ctx->late = 1;
+    if (tf_tx_out_of_time(ctx->pass.tx) == 1) {
+        if (!ctx->pass.late) {
+            ctx->pass.late = 1;
             ngx_log_error(NGX_LOG_WARN, r->connection->log, 0, "tripfuse: inspection took longer than %M ms, request %s",
-                          ctx->time_limit, rc == TF_STOP ? "refused" : "passed on without the rest of it");
+                          ctx->pass.time_limit, rc == TF_STOP ? "refused" : "passed on without the rest of it");
         }
         if (ctx->reason == NO_REASON) {
             ctx->reason = REASON_TIME;
@@ -863,11 +880,11 @@ body_ready(ngx_http_request_t *r)
 {
     ctx_t  *ctx = ngx_http_get_module_ctx(r, ngx_http_tripfuse_module);
 
-    ctx->body_read = 1;
-    if (!ctx->waiting_body) {
+    ctx->pass.body_read = 1;
+    if (!ctx->pass.waiting_body) {
         r->main->count--;
     } else {
-        ctx->waiting_body = 0;
+        ctx->pass.waiting_body = 0;
         r->write_event_handler = ngx_http_core_run_phases;
         ngx_http_core_run_phases(r);
     }
@@ -977,9 +994,9 @@ read_tls_group(ngx_http_request_t *r, ctx_t *ctx)
 #else
     (void) v;
 #endif
-    tf_tx_set(ctx->tx, "tls_group", str(g));
+    tf_tx_set(ctx->pass.tx, "tls_group", str(g));
     if (ctx->pqc) {
-        set_number(ctx->tx, "pqc", ctx->pqc - 1);
+        set_number(ctx->pass.tx, "pqc", ctx->pqc - 1);
     }
 }
 
@@ -995,7 +1012,7 @@ new_ctx(ngx_http_request_t *r)
     }
     cln->handler = ctx_cleanup;
     cln->data = ctx;
-    ctx->last = &ctx->held;
+    ctx->timed = (metrics(r) && ngx_random() % TIMED == 0);
     ngx_http_set_ctx(r, ctx, ngx_http_tripfuse_module);
     return ctx;
 }
@@ -1042,8 +1059,9 @@ static void
 copy_var(ngx_http_request_t *r, ctx_t *ctx, const char *name, ngx_str_t *out)
 {
     u_char  buf[256];
-    int     n = tf_tx_get(ctx->tx, name, buf, sizeof(buf));
+    int     n = tf_tx_get(ctx->pass.tx, name, buf, sizeof(buf));
 
+    ngx_str_null(out);
     if (n > 0 && (out->data = ngx_pnalloc(r->pool, n)) != NULL) {
         ngx_memcpy(out->data, buf, n);
         out->len = n;
@@ -1051,11 +1069,69 @@ copy_var(ngx_http_request_t *r, ctx_t *ctx, const char *name, ngx_str_t *out)
 }
 
 
+/* A look for a variable that turned out to be of no use. */
+static void
+discard(ctx_t *ctx)
+{
+    tf_tx_free(ctx->pass.tx);
+    ngx_memzero(&ctx->pass, sizeof(pass_t));
+    ngx_memzero(&ctx->who, sizeof(who_t));
+    ngx_str_null(&ctx->agent_claim);
+}
+
+
+static void
+write_log(ngx_http_request_t *r, ctx_t *ctx)
+{
+    size_t  i, n;
+    u_char  line[1400];
+
+    metrics_t  *m = metrics(r);
+
+    (void) tf_tx_phase(ctx->pass.tx, 5);
+
+    for (i = 0; m && (n = tf_tx_hit(ctx->pass.tx, i)) > 0; i++) {
+        count_rule(m, n);
+    }
+    for (i = 0; (n = tf_tx_log(ctx->pass.tx, i, line, sizeof(line))) > 0; i++) {
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0, "tripfuse: %*s", n, line);
+    }
+}
+
+
+/* The next location has a policy of its own. */
+static void
+end_pass(ngx_http_request_t *r, ctx_t *ctx)
+{
+    uint32_t  rule = matched_rule(ctx);
+
+    if (rule) {
+        ctx->earlier = rule;
+    }
+    write_log(r, ctx);
+    ctx->spent = tf_tx_time_spent(ctx->pass.tx);
+    tf_tx_free(ctx->pass.tx);
+    ngx_memzero(&ctx->pass, sizeof(pass_t));
+}
+
+
+/* The address was that of a proxy. What it proved, and what it was refused
+ * for, says nothing about the client behind it. */
+static void
+forget_addr(ctx_t *ctx)
+{
+    ngx_memzero(&ctx->who, sizeof(who_t));
+    if (ctx->reason == REASON_HELD || ctx->reason == REASON_DENIED) {
+        ctx->reason = NO_REASON;
+    }
+}
+
+
 static ngx_uint_t
 same_addr(ngx_http_request_t *r, ctx_t *ctx)
 {
-    return ctx->addr.len == r->connection->addr_text.len
-           && ngx_memcmp(ctx->addr.data, r->connection->addr_text.data, ctx->addr.len) == 0;
+    return ctx->who.addr.len == r->connection->addr_text.len
+           && ngx_memcmp(ctx->who.addr.data, r->connection->addr_text.data, ctx->who.addr.len) == 0;
 }
 
 
@@ -1064,16 +1140,15 @@ same_addr(ngx_http_request_t *r, ctx_t *ctx)
 static ngx_uint_t
 outdated(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
 {
-    return ctx->tx == NULL || ctx->rules != conf->rules || ctx->mode != conf->mode || !same_addr(r, ctx)
-           || ctx->uri.data != r->uri.data || ctx->uri.len != r->uri.len;
+    return ctx->pass.tx == NULL || ctx->pass.rules != conf->rules || ctx->pass.mode != conf->mode || !same_addr(r, ctx)
+           || ctx->pass.uri.data != r->uri.data || ctx->pass.uri.len != r->uri.len;
 }
 
 
 static ngx_int_t
-start(ngx_http_request_t *r, loc_conf_t *conf, ctx_t **out)
+start(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
 {
     u_char               id[NGX_INT64_LEN * 2 + 2];
-    ctx_t               *ctx;
     tf_str               s;
     ngx_int_t            n;
     ngx_str_t            scheme, host, line = r->request_line, uri = r->unparsed_uri;
@@ -1082,27 +1157,22 @@ start(ngx_http_request_t *r, loc_conf_t *conf, ctx_t **out)
     ngx_list_part_t     *part;
     ngx_table_elt_t     *h;
 
-    ctx = new_ctx(r);
-    if (ctx == NULL) {
-        return NGX_ERROR;
-    }
-    ctx->rules = conf->rules;
-    ctx->mode = conf->mode;
-    ctx->addr = r->connection->addr_text;
-    ctx->uri = r->uri;
-    *out = ctx;
+    ctx->pass.last = &ctx->pass.held;
+    ctx->pass.rules = conf->rules;
+    ctx->pass.mode = conf->mode;
+    ctx->who.addr = r->connection->addr_text;
+    ctx->pass.uri = r->uri;
 
-    ctx->tx = tf_tx_new(conf->rules, conf->mode == MODE_DETECT ? MODE_DETECT : conf->mode);
-    if (ctx->tx == NULL) {
+    ctx->pass.tx = tf_tx_new(conf->rules, conf->mode == MODE_DETECT ? MODE_DETECT : conf->mode);
+    if (ctx->pass.tx == NULL) {
         return NGX_ERROR;
     }
-    if (metrics(r) && ngx_random() % TIMED == 0) {
-        ctx->timed = 1;
-        tf_tx_measure(ctx->tx, 1);
+    if (ctx->timed) {
+        tf_tx_measure(ctx->pass.tx, 1);
     }
 
     if (conf->planted) {
-        tf_tx_watch(ctx->tx, conf->planted);
+        tf_tx_watch(ctx->pass.tx, conf->planted);
     }
 
     s.data = id;
@@ -1110,15 +1180,15 @@ start(ngx_http_request_t *r, loc_conf_t *conf, ctx_t **out)
     if (ngx_connection_local_sockaddr(r->connection, NULL, 0) != NGX_OK) {
         return NGX_ERROR;
     }
-    tf_tx_connection(ctx->tx, str(r->connection->addr_text), (uint16_t) ngx_inet_get_port(r->connection->sockaddr),
+    tf_tx_connection(ctx->pass.tx, str(r->connection->addr_text), (uint16_t) ngx_inet_get_port(r->connection->sockaddr),
                      (uint16_t) ngx_inet_get_port(r->connection->local_sockaddr), s);
     if (conf->planted && conf->mode == MODE_ON && tf_decoys_find(conf->planted, str(r->uri), &file)
         && hide_path(r, &uri, &line) != NGX_OK)
     {
         return NGX_ERROR;
     }
-    tf_tx_request_line(ctx->tx, str(r->method_name), str(uri), str(r->http_protocol), str(line));
-    tf_tx_signed_uri(ctx->tx, str(r->unparsed_uri));
+    tf_tx_request_line(ctx->pass.tx, str(r->method_name), str(uri), str(r->http_protocol), str(line));
+    tf_tx_signed_uri(ctx->pass.tx, str(r->unparsed_uri));
 
     part = &r->headers_in.headers.part;
     h = part->elts;
@@ -1131,7 +1201,7 @@ start(ngx_http_request_t *r, loc_conf_t *conf, ctx_t **out)
             h = part->elts;
             i = 0;
         }
-        tf_tx_request_header(ctx->tx, str(h[i].key), str(h[i].value));
+        tf_tx_request_header(ctx->pass.tx, str(h[i].key), str(h[i].value));
     }
 
     /* HTTP/2 and HTTP/3 carry the host in :authority, not in a header. */
@@ -1139,7 +1209,7 @@ start(ngx_http_request_t *r, loc_conf_t *conf, ctx_t **out)
     if (r->headers_in.host == NULL && host.len) {
         s.data = (u_char *) "Host";
         s.len = 4;
-        tf_tx_request_header(ctx->tx, s, str(host));
+        tf_tx_request_header(ctx->pass.tx, s, str(host));
     }
 
     read_tls_group(r, ctx);
@@ -1151,12 +1221,22 @@ start(ngx_http_request_t *r, loc_conf_t *conf, ctx_t **out)
             ngx_str_set(&scheme, "https");
         }
 #endif
-        n = tf_tx_agent(ctx->tx, str(scheme), str(host), ngx_time());
-        ctx->verified = (n == 1);
-        ctx->claimed = (n == 3);
-        copy_var(r, ctx, "agent_id", &ctx->agent);
-        copy_var(r, ctx, "agent_kind", &ctx->agent_kind);
+        n = tf_tx_agent(ctx->pass.tx, str(scheme), str(host), ngx_time());
+        ctx->who.verified = (n == 1);
+        ctx->who.claimed = (n == 3);
+        copy_var(r, ctx, "agent_id", &ctx->who.agent);
+        copy_var(r, ctx, "agent_kind", &ctx->who.kind);
         copy_var(r, ctx, "agent_claim", &ctx->agent_claim);
+    } else {
+        /* No list here: what an earlier location found out still holds. */
+        if (ctx->who.agent.len) {
+            tf_tx_set(ctx->pass.tx, "agent", str(results[ctx->who.verified ? 0 : ctx->who.claimed ? 1 : 2]));
+            tf_tx_set(ctx->pass.tx, "agent_id", str(ctx->who.agent));
+            tf_tx_set(ctx->pass.tx, "agent_kind", str(ctx->who.kind));
+        }
+        if (ctx->agent_claim.len) {
+            tf_tx_set(ctx->pass.tx, "agent_claim", str(ctx->agent_claim));
+        }
     }
 
     return NGX_OK;
@@ -1171,18 +1251,18 @@ check_planted(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
     int       n, deliberate = 0;
     uint64_t  files[8];
 
-    n = (conf->planted && !ctx->credential) ? tf_tx_planted(ctx->tx, files, 8, &deliberate) : 0;
+    n = (conf->planted && !ctx->pass.credential) ? tf_tx_planted(ctx->pass.tx, files, 8, &deliberate) : 0;
     if (n <= 0) {
         return NGX_DECLINED;
     }
-    ctx->credential = 1;
+    ctx->pass.credential = 1;
     ctx->lured = !deliberate;
     ctx->reason = REASON_CREDENTIAL;
     fetch_find(r, conf->tracker, ctx, files, n);
-    set_number(ctx->tx, "decoy_credential", 1);
+    set_number(ctx->pass.tx, "decoy_credential", 1);
     ngx_log_error(NGX_LOG_WARN, r->connection->log, 0, "tripfuse: credential from a decoy file used%s",
                   deliberate ? "" : ", perhaps by way of a link");
-    if (deliberate && !ctx->trusted) {
+    if (deliberate && !ctx->pass.trusted) {
         tracker_hold(r, conf, "credential from a decoy file used");
     }
     if (conf->mode != MODE_ON) {
@@ -1208,7 +1288,7 @@ serve_decoy(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
         return NGX_HTTP_NOT_ALLOWED;
     }
     ctx->answered = 1;
-    if (r->method == NGX_HTTP_GET && tf_tx_from_elsewhere(ctx->tx) == 0) {
+    if (r->method == NGX_HTTP_GET && tf_tx_from_elsewhere(ctx->pass.tx) == 0) {
         fetch_add(r, conf->tracker, f.id);
     }
     ngx_log_error(NGX_LOG_WARN, r->connection->log, 0, "tripfuse: decoy file sent");
@@ -1237,16 +1317,16 @@ check_client(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
     ngx_str_t   *d;
     ngx_uint_t   i, planted;
 
-    ctx->conf = conf;
+    ctx->pass.conf = conf;
     if (conf->tracker && (ctx->counted == NULL || ctx->counted->mode != MODE_ON || conf->mode == MODE_ON)) {
         /* An error page without a tracker, or in detection mode, does not make
          * a probe disappear. */
         ctx->counted = conf;
     }
     ctx->pqc_log |= (conf->pqc == PQC_LOG);
-    ctx->uri = r->uri;
-    ctx->client_held = 0;
-    ctx->decoy = 0;
+    ctx->pass.uri = r->uri;
+    ctx->pass.client_held = 0;
+    ctx->pass.decoy = 0;
 
     tracker_check(r, conf, ctx);
 
@@ -1257,57 +1337,38 @@ check_client(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
     }
 
     planted = (conf->planted && tf_decoys_find(conf->planted, str(r->uri), &file));
-    ctx->decoy = planted;
-    ctx->sending = 0;
+    ctx->pass.decoy = planted;
+    ctx->pass.sending = 0;
 
     if (conf->decoys) {
         d = conf->decoys->elts;
         for (i = 0; i < conf->decoys->nelts; i++) {
             if (d[i].len == r->uri.len && ngx_strncmp(d[i].data, r->uri.data, d[i].len) == 0) {
-                ctx->decoy = 1;
+                ctx->pass.decoy = 1;
                 break;
             }
         }
     }
-    set_number(ctx->tx, "decoy", ctx->decoy);
+    set_number(ctx->pass.tx, "decoy", ctx->pass.decoy);
 
-    if ((ctx->client_held || ctx->decoy) && !ctx->credential) {
-        ctx->reason = ctx->client_held ? REASON_HELD : REASON_DECOY;
+    if ((ctx->pass.client_held || ctx->pass.decoy) && !ctx->pass.credential) {
+        ctx->reason = ctx->pass.client_held ? REASON_HELD : REASON_DECOY;
     }
-    if (planted && !ctx->client_held) {
+    if (planted && !ctx->pass.client_held) {
         /* Not held: that would tell the client what the file is for. In
          * detection mode the application answers. */
-        ctx->sending = (conf->mode == MODE_ON);
+        ctx->pass.sending = (conf->mode == MODE_ON);
         return NGX_DECLINED;
     }
-    if (ctx->decoy && !ctx->client_held && !ctx->trusted) {
+    if (ctx->pass.decoy && !ctx->pass.client_held && !ctx->pass.trusted) {
         tracker_hold(r, conf, "decoy touched");
     }
-    if (conf->mode == MODE_ON && (ctx->client_held || ctx->decoy)) {
+    if (conf->mode == MODE_ON && (ctx->pass.client_held || ctx->pass.decoy)) {
         ctx->blocked = 1;
         /* A decoy looks like an ordinary miss. */
-        return ctx->client_held ? NGX_HTTP_FORBIDDEN : NGX_HTTP_NOT_FOUND;
+        return ctx->pass.client_held ? NGX_HTTP_FORBIDDEN : NGX_HTTP_NOT_FOUND;
     }
     return NGX_DECLINED;
-}
-
-
-static void
-write_log(ngx_http_request_t *r, ctx_t *ctx)
-{
-    size_t  i, n;
-    u_char  line[1400];
-
-    metrics_t  *m = metrics(r);
-
-    (void) tf_tx_phase(ctx->tx, 5);
-
-    for (i = 0; m && (n = tf_tx_hit(ctx->tx, i)) > 0; i++) {
-        count_rule(m, n);
-    }
-    for (i = 0; (n = tf_tx_log(ctx->tx, i, line, sizeof(line))) > 0; i++) {
-        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0, "tripfuse: %*s", n, line);
-    }
 }
 
 
@@ -1342,16 +1403,10 @@ inspect(ngx_http_request_t *r)
 {
     int                        overflow, partial;
     u_char                    *copy = NULL;
-    ngx_uint_t                 fresh = 0, pqc_log = 0, verified = 0, claimed = 0, denied, trusted, moved, spent_before = 0, timed = 0, reason = NO_REASON;
-    loc_conf_t                *counted = NULL;
-    ngx_str_t                  agent = ngx_null_string, kind = ngx_null_string, claim = ngx_null_string, word;
+    ngx_uint_t                 fresh, moved, trusted;
     ctx_t                     *ctx;
     size_t                     limit;
     tf_str                     body;
-    uint32_t                   earlier = 0;
-    uint64_t                   spent = 0;
-    tf_fetch                  *fetched_by = NULL;
-    ngx_uint_t                 fetched_n = 0, lured = 0;
     ngx_int_t                  rc;
     loc_conf_t                *conf;
     ngx_http_core_loc_conf_t  *clcf;
@@ -1380,115 +1435,52 @@ inspect(ngx_http_request_t *r)
         return NGX_DECLINED;
     }
 
-    if (ctx && !ctx->begun && outdated(r, conf, ctx)) {
-        ctx_cleanup(ctx);
-        ctx = NULL;
+    if (ctx == NULL && (ctx = new_ctx(r)) == NULL) {
+        return engine_failed(r, conf, NULL);
+    }
+    if (!ctx->pass.begun && outdated(r, conf, ctx)) {
+        discard(ctx);
     }
 
-    moved = (ctx && !same_addr(r, ctx));
-    if (ctx == NULL || ctx->conf != conf || moved) {
-        denied = on_lists(r, conf, &trusted);
-        if (denied) {
-            reason = REASON_DENIED;
+    moved = (ctx->who.addr.len && !same_addr(r, ctx));
+    if (moved) {
+        forget_addr(ctx);
+    }
+    trusted = ctx->pass.trusted;
+    if (ctx->pass.conf != conf || moved) {
+        if (on_lists(r, conf, &trusted)) {
+            ctx->reason = REASON_DENIED;
             if (conf->mode == MODE_ON) {
                 /* Before the engine: a flood from a listed network costs little. */
-                if (ctx == NULL && (ctx = new_ctx(r)) == NULL) {
-                    return NGX_HTTP_INTERNAL_SERVER_ERROR;
-                }
-                if (moved) {
-                    /* Proved and allowed was the proxy, not this client. */
-                    ctx->verified = 0;
-                    ngx_str_null(&ctx->agent);
-                    ngx_str_null(&ctx->agent_kind);
-                }
-                ctx->trusted = 0;
+                ctx->pass.trusted = 0;
                 ctx->blocked = 1;
-                ctx->reason = reason;
                 ngx_log_error(NGX_LOG_INFO, r->connection->log, 0, "tripfuse: refused, client is on the deny list");
                 return NGX_HTTP_FORBIDDEN;
             }
         }
-    } else {
-        trusted = ctx->trusted;
     }
 
-    if (ctx && ctx->tx && (ctx->rules != conf->rules || ctx->mode != conf->mode || moved)) {
-        /* An internal redirect led to a location with a policy of its own, or
-         * one that takes the client's address from elsewhere. */
-        earlier = matched_rule(ctx);
-        if (earlier == 0) {
-            earlier = ctx->earlier;
-        }
-        counted = ctx->counted;
-        if (reason == NO_REASON && !(moved && (ctx->reason == REASON_HELD || ctx->reason == REASON_DENIED))) {
-            reason = ctx->reason;
-        }
-        pqc_log = ctx->pqc_log;
-        /* A location with a list of agents judges for itself, and an address
-         * that was only a proxy's proves nothing. */
-        if (conf->agents.len == 0 && !moved) {
-            verified = ctx->verified;
-            claimed = ctx->claimed;
-            agent = ctx->agent;
-            kind = ctx->agent_kind;
-        }
-        claim = ctx->agent_claim;
-        fetched_by = ctx->fetched_by;
-        fetched_n = ctx->fetched_n;
-        lured = ctx->lured;
-        write_log(r, ctx);
-        spent = tf_tx_time_spent(ctx->tx);
-        spent_before = 1;
-        timed = ctx->timed;
-        ctx_cleanup(ctx);
-        ctx = NULL;
+    if (ctx->pass.tx && (ctx->pass.rules != conf->rules || ctx->pass.mode != conf->mode || moved)) {
+        end_pass(r, ctx);
     }
-
-    if (ctx == NULL && start(r, conf, &ctx) != NGX_OK) {
+    if (ctx->pass.tx == NULL && start(r, conf, ctx) != NGX_OK) {
+        discard(ctx);
         return engine_failed(r, conf, ctx);
     }
-    if (!ctx->begun) {
-        ctx->earlier = earlier;
-        ctx->counted = counted;
-        ctx->pqc_log = pqc_log;
-        ctx->fetched_by = fetched_by;
-        ctx->fetched_n = fetched_n;
-        ctx->lured = lured;
-        ctx->time_limit = conf->time_limit;
-        if (ctx->timed != timed && spent_before) {
-            /* One request, one decision. */
-            ctx->timed = timed;
-            tf_tx_measure(ctx->tx, timed);
-        }
-        tf_tx_add_time(ctx->tx, spent);
-        tf_tx_limit_time(ctx->tx, conf->time_limit);
-        if (verified || claimed || agent.len) {
-            ctx->verified = verified;
-            ctx->claimed = claimed;
-            ctx->agent = agent;
-            ctx->agent_kind = kind;
-            word = results[verified ? 0 : claimed ? 1 : 2];
-            tf_tx_set(ctx->tx, "agent", str(word));
-            tf_tx_set(ctx->tx, "agent_id", str(agent));
-            tf_tx_set(ctx->tx, "agent_kind", str(kind));
-        }
-        if (conf->agents.len == 0 && claim.len) {
-            ctx->agent_claim = claim;
-            tf_tx_set(ctx->tx, "agent_claim", str(claim));
-        }
+    fresh = !ctx->pass.begun;
+    if (fresh) {
+        ctx->pass.begun = 1;
+        ctx->pass.time_limit = conf->time_limit;
+        tf_tx_add_time(ctx->pass.tx, ctx->spent);
+        tf_tx_limit_time(ctx->pass.tx, conf->time_limit);
     }
-    fresh = !ctx->begun;
-    ctx->begun = 1;
-    ctx->trusted = trusted;
-    if (reason) {
-        ctx->reason = reason;
-    }
+    ctx->pass.trusted = trusted;
 
     /* These depend on the location, and a redirect can lead to a stricter one. */
-    if (ctx->conf != conf || ctx->uri.len != r->uri.len || ctx->uri.data != r->uri.data) {
+    if (ctx->pass.conf != conf || ctx->pass.uri.len != r->uri.len || ctx->pass.uri.data != r->uri.data) {
         rc = check_client(r, conf, ctx);
         if (ctx->timed) {
-            tf_tx_measure(ctx->tx, 0);
+            tf_tx_measure(ctx->pass.tx, 0);
         }
         if (rc != NGX_DECLINED) {
             return rc;
@@ -1511,21 +1503,21 @@ inspect(ngx_http_request_t *r)
         }
     }
 
-    if (ctx->request_done) {
-        return ctx->sending ? serve_decoy(r, conf, ctx) : NGX_DECLINED;
+    if (ctx->pass.request_done) {
+        return ctx->pass.sending ? serve_decoy(r, conf, ctx) : NGX_DECLINED;
     }
 
     limit = tf_rules_body_limit(conf->rules, &partial);
 
-    if (!ctx->body_read && tf_tx_body_access(ctx->tx) == 1
+    if (!ctx->pass.body_read && tf_tx_body_access(ctx->pass.tx) == 1
         && (r->headers_in.content_length_n > 0 || r->headers_in.chunked))
     {
-        if (ctx->waiting_body) {
+        if (ctx->pass.waiting_body) {
             return NGX_DONE;
         }
         /* Known too large: refuse before the upload, not after it. */
         if (r->headers_in.content_length_n > 0 && (uint64_t) r->headers_in.content_length_n > limit
-            && !partial && tf_tx_blocking(ctx->tx) == 1)
+            && !partial && tf_tx_blocking(ctx->pass.tx) == 1)
         {
             return body_too_large(r, ctx);
         }
@@ -1534,22 +1526,22 @@ inspect(ngx_http_request_t *r)
         if (rc == NGX_ERROR || rc >= NGX_HTTP_SPECIAL_RESPONSE) {
             return rc;
         }
-        if (!ctx->body_read) {
+        if (!ctx->pass.body_read) {
             /* The access phase does not drop the reference that reading took,
              * as it would for a content handler. Kept, it would leave the
              * connection open for good if nginx refuses the rest of the body. */
             r->main->count--;
-            ctx->waiting_body = 1;
+            ctx->pass.waiting_body = 1;
             return NGX_DONE;
         }
     }
 
-    ctx->request_done = 1;
-    if (ctx->body_read) {
-        if (collect_body(r, limit, !partial && tf_tx_blocking(ctx->tx) == 1, &body, &overflow, &copy) != NGX_OK) {
+    ctx->pass.request_done = 1;
+    if (ctx->pass.body_read) {
+        if (collect_body(r, limit, !partial && tf_tx_blocking(ctx->pass.tx) == 1, &body, &overflow, &copy) != NGX_OK) {
             return engine_failed(r, conf, ctx);
         }
-        if (overflow && !partial && tf_tx_blocking(ctx->tx) == 1) {
+        if (overflow && !partial && tf_tx_blocking(ctx->pass.tx) == 1) {
             return body_too_large(r, ctx);
         }
     } else {
@@ -1559,7 +1551,7 @@ inspect(ngx_http_request_t *r)
     if (overflow) {
         count_unread(r, REQUEST_REST);
     }
-    tf_tx_request_body(ctx->tx, body, overflow);
+    tf_tx_request_body(ctx->pass.tx, body, overflow);
     if (copy) {
         ngx_pfree(r->pool, copy);
     }
@@ -1567,7 +1559,7 @@ inspect(ngx_http_request_t *r)
     if (rc == NGX_DECLINED) {
         rc = run_phase(r, conf, ctx, 2);
     }
-    return (rc == NGX_DECLINED && ctx->sending) ? serve_decoy(r, conf, ctx) : rc;
+    return (rc == NGX_DECLINED && ctx->pass.sending) ? serve_decoy(r, conf, ctx) : rc;
 }
 
 
@@ -1597,7 +1589,7 @@ add_response_header(ctx_t *ctx, const char *name, ngx_str_t value)
     n.data = (const u_char *) name;
     n.len = ngx_strlen(name);
     if (value.len) {
-        tf_tx_response_header(ctx->tx, n, str(value));
+        tf_tx_response_header(ctx->pass.tx, n, str(value));
     }
 }
 
@@ -1643,12 +1635,12 @@ header_filter(ngx_http_request_t *r)
         r->headers_out.location = h;
         ctx->redirect.len = 0;
     }
-    if (ctx == NULL || ctx->tx == NULL || !ctx->begun || ctx->blocked || ctx->answered || ctx->headers_seen || conf->rules == NULL) {
+    if (ctx == NULL || ctx->pass.tx == NULL || !ctx->pass.begun || ctx->blocked || ctx->answered || ctx->pass.headers_seen || conf->rules == NULL) {
         return next_header_filter(r);
     }
-    ctx->headers_seen = 1;
+    ctx->pass.headers_seen = 1;
 
-    tf_tx_response_status(ctx->tx, (int) r->headers_out.status, str(r->http_protocol));
+    tf_tx_response_status(ctx->pass.tx, (int) r->headers_out.status, str(r->http_protocol));
     add_response_header(ctx, "Content-Type", r->headers_out.content_type);
     part = &r->headers_out.headers.part;
     h = part->elts;
@@ -1662,7 +1654,7 @@ header_filter(ngx_http_request_t *r)
             i = 0;
         }
         if (h[i].hash) {
-            tf_tx_response_header(ctx->tx, str(h[i].key), str(h[i].value));
+            tf_tx_response_header(ctx->pass.tx, str(h[i].key), str(h[i].value));
         }
     }
 
@@ -1674,7 +1666,7 @@ header_filter(ngx_http_request_t *r)
     if (r->header_only || r->method == NGX_HTTP_HEAD
         || r->headers_out.status == NGX_HTTP_NO_CONTENT
         || r->headers_out.status == NGX_HTTP_NOT_MODIFIED
-        || tf_tx_wants_response_body(ctx->tx) != 1)
+        || tf_tx_wants_response_body(ctx->pass.tx) != 1)
     {
         return next_header_filter(r);
     }
@@ -1685,7 +1677,7 @@ header_filter(ngx_http_request_t *r)
     }
 
     /* Hold the header back until the body has been checked. */
-    ctx->holding = 1;
+    ctx->pass.holding = 1;
     r->main_filter_need_in_memory = 1;
     r->filter_need_in_memory = 1;
     r->allow_ranges = 0;
@@ -1735,9 +1727,9 @@ hold_body(ngx_http_request_t *r, ctx_t *ctx, ngx_chain_t *in, ngx_uint_t *last)
 
         cl->buf = b;
         cl->next = NULL;
-        *ctx->last = cl;
-        ctx->last = &cl->next;
-        ctx->held_size += n;
+        *ctx->pass.last = cl;
+        ctx->pass.last = &cl->next;
+        ctx->pass.held_size += n;
     }
     return NGX_OK;
 }
@@ -1757,7 +1749,7 @@ body_filter(ngx_http_request_t *r, ngx_chain_t *in)
     ngx_chain_t  *cl;
 
     ctx = (r == r->main) ? ngx_http_get_module_ctx(r, ngx_http_tripfuse_module) : NULL;
-    if (ctx == NULL || !ctx->holding) {
+    if (ctx == NULL || !ctx->pass.holding) {
         return next_body_filter(r, in);
     }
     conf = ngx_http_get_module_loc_conf(r, ngx_http_tripfuse_module);
@@ -1766,37 +1758,37 @@ body_filter(ngx_http_request_t *r, ngx_chain_t *in)
         return NGX_ERROR;
     }
     limit = tf_rules_response_limit(conf->rules, &reject);
-    if (!last && ctx->held_size <= limit) {
+    if (!last && ctx->pass.held_size <= limit) {
         return NGX_OK;
     }
-    ctx->holding = 0;
+    ctx->pass.holding = 0;
 
-    if (ctx->held_size > limit && reject && tf_tx_blocking(ctx->tx) == 1) {
+    if (ctx->pass.held_size > limit && reject && tf_tx_blocking(ctx->pass.tx) == 1) {
         ctx->blocked = 1;
-        ctx->held = NULL;
+        ctx->pass.held = NULL;
         return refuse_response(r, NGX_HTTP_INTERNAL_SERVER_ERROR);
     }
 
-    body.len = ngx_min(ctx->held_size, limit);
+    body.len = ngx_min(ctx->pass.held_size, limit);
     p = ngx_palloc(r->pool, body.len + 1);
     if (p == NULL) {
         return NGX_ERROR;
     }
     body.data = p;
-    for (n = body.len, cl = ctx->held; cl && n; cl = cl->next) {
+    for (n = body.len, cl = ctx->pass.held; cl && n; cl = cl->next) {
         size_t  k = ngx_min(n, (size_t) (cl->buf->last - cl->buf->pos));
         p = ngx_cpymem(p, cl->buf->pos, k);
         n -= k;
     }
 
-    if (ctx->held_size > limit) {
+    if (ctx->pass.held_size > limit) {
         count_unread(r, RESPONSE_REST);
     }
-    tf_tx_response_body(ctx->tx, body, ctx->held_size > limit);
+    tf_tx_response_body(ctx->pass.tx, body, ctx->pass.held_size > limit);
     ngx_pfree(r->pool, (void *) body.data);
     rc = run_phase(r, conf, ctx, 4);
     if (rc != NGX_DECLINED) {
-        ctx->held = NULL;
+        ctx->pass.held = NULL;
         return refuse_response(r, rc);
     }
 
@@ -1804,8 +1796,8 @@ body_filter(ngx_http_request_t *r, ngx_chain_t *in)
     if (rc == NGX_ERROR || rc > NGX_OK || r->header_only) {
         return rc;
     }
-    cl = ctx->held;
-    ctx->held = NULL;
+    cl = ctx->pass.held;
+    ctx->pass.held = NULL;
     return next_body_filter(r, cl);
 }
 
@@ -1823,15 +1815,15 @@ log_handler(ngx_http_request_t *r)
         return NGX_OK;
     }
     ctx = find_ctx(r);
-    if (ctx && ctx->blocked && (ctx->tx == NULL || !ctx->begun)) {
+    if (ctx && ctx->blocked && (ctx->pass.tx == NULL || !ctx->pass.begun)) {
         /* On the deny list, refused before the engine. */
         count_request(r, ctx);
     }
-    if (ctx == NULL || ctx->tx == NULL || !ctx->begun) {
+    if (ctx == NULL || ctx->pass.tx == NULL || !ctx->pass.begun) {
         return NGX_OK;
     }
-    if (!ctx->headers_seen) {
-        tf_tx_response_status(ctx->tx, (int) (r->err_status ? r->err_status : r->headers_out.status),
+    if (!ctx->pass.headers_seen) {
+        tf_tx_response_status(ctx->pass.tx, (int) (r->err_status ? r->err_status : r->headers_out.status),
                               str(r->http_protocol));
     }
     write_log(r, ctx);
@@ -1841,9 +1833,6 @@ log_handler(ngx_http_request_t *r)
     rule = matched_rule(ctx);
     if (rule == 0) {
         rule = ctx->earlier;
-    }
-    if (rule) {
-        ctx->rule = rule;
     }
     if (ctx->pqc_log && ctx->pqc == 1) {
         ngx_log_error(NGX_LOG_INFO, r->connection->log, 0, "tripfuse: key exchange is not post-quantum");
@@ -1871,7 +1860,7 @@ agent(ctx_t *ctx)
 {
     static ngx_str_t  invalid = ngx_string("invalid"), claimed = ngx_string("claimed"), none = ngx_null_string;
 
-    return ctx->verified ? ctx->agent : ctx->claimed ? claimed : ctx->agent.len ? invalid : none;
+    return ctx->who.verified ? ctx->who.agent : ctx->who.claimed ? claimed : ctx->who.agent.len ? invalid : none;
 }
 
 
@@ -1897,14 +1886,14 @@ event(ngx_http_request_t *r, ctx_t *ctx, ngx_str_t *out)
     e.action = str(action(ctx));
     e.reason = str(reasons[reason_of(ctx)]);
     e.agent = str(agent(ctx));
-    e.agent_kind = str(ctx->agent_kind);
+    e.agent_kind = str(ctx->who.kind);
     e.agent_claim = str(ctx->agent_claim);
     e.status = (int) (r->err_status ? r->err_status : r->headers_out.status);
     e.post_quantum = (int) ctx->pqc - 1;
     e.fetched_by = ctx->fetched_by;
     e.fetched_n = ctx->fetched_n;
 
-    n = tf_tx_event(ctx->tx, &e, buf, sizeof(buf));
+    n = tf_tx_event(ctx->pass.tx, &e, buf, sizeof(buf));
     out->data = ngx_pnalloc(r->pool, n);
     if (out->data == NULL) {
         return NGX_ERROR;
@@ -1925,29 +1914,27 @@ variable(ngx_http_request_t *r, ngx_http_variable_value_t *v, uintptr_t data)
     loc_conf_t  *conf;
     tf_verdict   w;
 
-    if (ctx && !ctx->begun && !ctx->blocked && r == r->main) {
+    if (r == r->main && (ctx == NULL || (!ctx->pass.begun && !ctx->blocked))) {
         conf = ngx_http_get_module_loc_conf(r, ngx_http_tripfuse_module);
-        if (outdated(r, conf, ctx)) {
-            ctx_cleanup(ctx);
-            ctx = NULL;
+        if (ctx && outdated(r, conf, ctx)) {
+            discard(ctx);
         }
-    }
-    if (ctx == NULL && r == r->main && r->headers_out.status == 0
-        && (data == VAR_AGENT || data == VAR_KIND || data == VAR_CLAIM))
-    {
-        /* limit_req and the like come before inspection. */
-        conf = ngx_http_get_module_loc_conf(r, ngx_http_tripfuse_module);
-        if (conf->mode != MODE_OFF && conf->rules && conf->agents.len) {
-            if (start(r, conf, &ctx) != NGX_OK && ctx) {
+        if ((ctx == NULL || ctx->pass.tx == NULL) && r->headers_out.status == 0
+            && (data == VAR_AGENT || data == VAR_KIND || data == VAR_CLAIM)
+            && conf->mode != MODE_OFF && conf->rules && conf->agents.len
+            && (ctx || (ctx = new_ctx(r)) != NULL))
+        {
+            /* limit_req and the like come before inspection. */
+            if (start(r, conf, ctx) != NGX_OK) {
                 /* Half a request must not be inspected: inspect() starts anew. */
-                ctx_cleanup(ctx);
-            } else if (ctx && ctx->timed) {
-                tf_tx_measure(ctx->tx, 0);
+                discard(ctx);
+            } else if (ctx->timed) {
+                tf_tx_measure(ctx->pass.tx, 0);
             }
         }
     }
-    if (ctx == NULL || (!ctx->blocked && (ctx->tx == NULL
-                                          || (!ctx->begun && data != VAR_AGENT && data != VAR_KIND && data != VAR_CLAIM))))
+    if (ctx == NULL || (!ctx->blocked && (ctx->pass.tx == NULL
+                                          || (!ctx->pass.begun && data != VAR_AGENT && data != VAR_KIND && data != VAR_CLAIM))))
     {
         v->not_found = 1;
         return NGX_OK;
@@ -1966,7 +1953,7 @@ variable(ngx_http_request_t *r, ngx_http_variable_value_t *v, uintptr_t data)
         }
         break;
     case VAR_RULE:
-        tf_tx_verdict(ctx->tx, ctx->blocked ? 0 : 1, &w);
+        tf_tx_verdict(ctx->pass.tx, ctx->blocked ? 0 : 1, &w);
         if (w.action == 0) {
             w.rule = ctx->earlier;
         }
@@ -1984,7 +1971,7 @@ variable(ngx_http_request_t *r, ngx_http_variable_value_t *v, uintptr_t data)
         if (p == NULL) {
             return NGX_ERROR;
         }
-        n = tf_tx_get(ctx->tx, "blocking_inbound_anomaly_score", p, 32);
+        n = tf_tx_get(ctx->pass.tx, "blocking_inbound_anomaly_score", p, 32);
         s.data = p;
         s.len = (n > 0) ? n : 0;
         break;
@@ -1992,7 +1979,7 @@ variable(ngx_http_request_t *r, ngx_http_variable_value_t *v, uintptr_t data)
         s = agent(ctx);
         break;
     case VAR_KIND:
-        s = ctx->agent_kind;
+        s = ctx->who.kind;
         break;
     case VAR_CLAIM:
         s = ctx->agent_claim;

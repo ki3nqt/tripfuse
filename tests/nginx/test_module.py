@@ -729,7 +729,7 @@ SecRule TX:agent_id "@streq https://agent.test" "id:41,phase:1,pass,nolog,setvar
         self.assertEqual([self.curl("/a/1", "-H", f"X-Real-IP: {ip}") for ip in ("192.0.2.1", "198.51.100.9")], ["200", "403"])
 
     def test_refused_address_does_not_inherit_from_the_proxy(self):
-        (self.dir / "agents.json").write_text(json.dumps({"agents": self.LOCAL}))
+        (self.dir / "agents.json").write_text(json.dumps({"agents": self.LOCAL + [{"kind": "tool", "names": ["SomeTool"]}]}))
         self.start(http=Events.HTTP.format(dir=self.dir).replace(self.REAL_IP, ""), location="",
                    server=f"""tripfuse on; tripfuse_rules_file rules.conf; tripfuse_agents agents.json; tripfuse_tracker zone=t paths=2 errors=2 hits=9 hold=60s;
                        location /a {{ tripfuse_allow 127.0.0.1; try_files /nope /in/x; }}
@@ -738,6 +738,9 @@ SecRule TX:agent_id "@streq https://agent.test" "id:41,phase:1,pass,nolog,setvar
             self.assertEqual(self.curl(f"/a{i}", "-A", "HelpBot", "-H", "X-Real-IP: 203.0.113.5"), "403")
         event = Events.events(self)[0]
         self.assertEqual((event["client"], event.get("agent"), event.get("agent_kind"), event["agent_claim"]), ("203.0.113.5", None, None, "assistant"))
+        self.curl("/a", "-A", "SomeTool", "-H", "X-Real-IP: 203.0.113.6")
+        event = Events.events(self)[-1]
+        self.assertEqual((event["client"], event.get("agent"), event["agent_claim"]), ("203.0.113.6", None, "tool"))
         self.assertIn("machine-like probing", self.log())
 
     def test_early_look_does_not_show_up_in_the_log_of_another_address(self):
