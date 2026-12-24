@@ -7,7 +7,7 @@ use crate::prefilter::{required_bytes, required_literals, ByteSet};
 use crate::transform::{self, T};
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, AhoCorasickKind, MatchKind};
 use regex::bytes::{Regex, RegexBuilder};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
@@ -630,15 +630,40 @@ fn phrases(list: &str) -> Vec<Vec<u8>> {
     list.split_ascii_whitespace().map(|p| p.as_bytes().to_ascii_lowercase()).collect()
 }
 
-/// Of longer literals the prefilter looks for the beginning only. With CRS 4 this
+/// Of longer literals the prefilter looks for a part only. With CRS 4 this
 /// makes the automaton eleven times smaller (8 MB), and rules out nearly as much.
 const MAX_LITERAL: usize = 8;
 
+/// What harmless requests are full of. A part of a literal that occurs here
+/// would make its rule run nearly every time.
+const ORDINARY: &str = "https://www. http://www. mozilla/5.0 (windows nt 10.0; win64; x64) (macintosh; intel mac os x \
+    (x11; linux x86_64) (iphone; cpu iphone os like mac os x) applewebkit/537.36 (khtml, like gecko) chrome/ version/ \
+    mobile/ safari/537.36 firefox/ gecko/20100101 application/json application/xml application/xhtml+xml \
+    application/x-www-form-urlencoded application/javascript application/octet-stream multipart/form-data; boundary=---- \
+    content-disposition: form-data; name= filename= content-type: text/html text/plain charset=utf-8 image/webp \
+    accept-encoding: gzip, deflate accept-language: keep-alive no-cache max-age= xmlhttprequest document password username session";
+
+/// The first part of a literal that is not ordinary, or else its beginning.
+/// What contains the whole contains every part.
+fn part(literal: &[u8]) -> Vec<u8> {
+    let first = &literal[..literal.len().min(MAX_LITERAL)];
+    literal.windows(MAX_LITERAL).find(|w| transform::find(ORDINARY.as_bytes(), w).is_none()).unwrap_or(first).to_vec()
+}
+
+/// Memory for the automaton of one set of rules, in bytes.
+const MAX_DFA: usize = 16 << 20;
+
 /// One look-up for each byte, for more memory. All worker processes share it.
-fn build_dfa(patterns: &[Vec<u8>]) -> Result<AhoCorasick, Error> {
+/// Where that takes too much, for example with a long @pmFromFile list, the
+/// slower and smaller kind has to do.
+fn build_prefilter(patterns: &[Vec<u8>]) -> Result<AhoCorasick, Error> {
+    // One state for each beginning, with an entry for each kind of byte.
+    let states = patterns.iter().flat_map(|p| (1..=p.len()).map(|n| &p[..n])).collect::<HashSet<_>>().len();
+    let kinds = patterns.iter().flatten().collect::<HashSet<_>>().len() + 1;
+    let kind = if states * kinds.next_power_of_two() * 4 > MAX_DFA { AhoCorasickKind::ContiguousNFA } else { AhoCorasickKind::DFA };
     AhoCorasickBuilder::new().ascii_case_insensitive(true).match_kind(MatchKind::Standard).prefilter(false)
         .start_kind(aho_corasick::StartKind::Unanchored)
-        .kind(Some(AhoCorasickKind::DFA)).build(patterns).map_err(|e| e.to_string())
+        .kind(Some(kind)).build(patterns).map_err(|e| e.to_string())
 }
 
 fn build_ac(patterns: &[Vec<u8>]) -> Result<AhoCorasick, Error> {
@@ -1125,8 +1150,7 @@ impl Parser {
                     if lits.is_none() {
                         without_literal.push(bit);
                     }
-                    // The first bytes will do: what contains the whole contains them.
-                    let mut lits: Vec<_> = lits.into_iter().flatten().map(|mut l| { l.truncate(MAX_LITERAL); l }).collect();
+                    let mut lits: Vec<_> = lits.into_iter().flatten().map(|l| part(&l)).collect();
                     lits.sort();
                     lits.dedup();
                     for l in lits {
@@ -1152,7 +1176,7 @@ impl Parser {
             without_literal.iter().for_each(|b| start[b / 64] |= 1 << (b % 64));
             let sets_of = Box::new(std::array::from_fn(|b| byte_sets.iter().enumerate()
                 .filter(|(_, s)| s.has(b as u8)).fold(0, |m, (n, _)| m | 1 << n)));
-            Some(Prefilter { ac: build_dfa(&pats)?, bits, start, sets_of, needs })
+            Some(Prefilter { ac: build_prefilter(&pats)?, bits, start, sets_of, needs })
         };
         let known: Vec<(u32, Vec<String>)> = self.items.iter().flatten()
             .filter_map(|i| if let Item::Rule(r) = i { Some((r.id, r.tags.clone())) } else { None }).collect();
@@ -1267,6 +1291,27 @@ mod tests {
             t.run(2);
         }
         t.verdict.as_ref().map_or(0, |v| v.rule)
+    }
+
+    #[test]
+    fn the_prefilter_looks_for_what_is_not_ordinary() {
+        let part = |l: &str| String::from_utf8(super::part(l.as_bytes())).unwrap();
+        assert_eq!(part("eval("), "eval(");
+        assert_eq!(part("xp_cmdshell"), "xp_cmdsh");
+        assert_eq!(part("https://evil.example/"), "ttps://e");
+        assert_eq!(part("document.cookie"), "ocument.");
+        assert_eq!(part("application/json"), "applicat");
+    }
+
+    #[test]
+    fn a_long_list_does_not_take_much_memory() {
+        // Numbers in an order that shares few beginnings.
+        let long: Vec<_> = (0..50_000u32).map(|n| format!("{:08x}", n.wrapping_mul(2_654_435_761)).into_bytes()).collect();
+        let few = super::build_prefilter(&long[..100]).unwrap();
+        let many = super::build_prefilter(&long).unwrap();
+        assert_eq!((few.kind(), many.kind()), (super::AhoCorasickKind::DFA, super::AhoCorasickKind::ContiguousNFA));
+        assert!(many.memory_usage() < super::MAX_DFA);
+        assert!(many.is_match(&long[49_999]));
     }
 
     #[test]

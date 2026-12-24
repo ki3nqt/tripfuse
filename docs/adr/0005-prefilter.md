@@ -20,7 +20,11 @@ Some rules have no such strings, for example those that look for command names w
 
 ## Added on 2026-12-24
 
-The automaton is a DFA: one look-up for each byte. With all strings of CRS 4 it would take 89 MB. So the prefilter only looks for the first eight bytes of each string, which takes 8 MB. That is safe, because a value with the whole string also has its beginning; it can only make a rule run that need not. Four or six bytes are smaller still, but more rules ran and JSON was slower. Twelve bytes take 28 MB.
+The automaton is a DFA: one look-up for each byte. With all strings of CRS 4 it would take 89 MB. So the prefilter only looks for eight bytes of each string, which takes 8 MB. That is safe, because a value with the whole string also has every part of it; it can only make a rule run that need not. Four or six bytes are smaller still, but more rules ran and JSON was slower. Twelve bytes take 28 MB.
+
+It takes the first eight bytes that harmless requests are not full of: for `https://evil.example/` not `https://`, but `ttps://e`.
+
+Each set of rules has its own automaton, so a location with rules of its own costs 8 MB more with CRS. A set that would need more than 16 MB, for example with a long `@pmFromFile` list, gets the smaller and slower kind.
 
 ## Alternatives
 
