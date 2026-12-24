@@ -83,7 +83,10 @@ typedef struct {
     ngx_chain_t  *held;          /* response body held for inspection */
     ngx_chain_t **last;
     size_t        held_size;
-    ngx_str_t     agent;
+    ngx_str_t     agent;         /* who it is, or why that is not proved */
+    ngx_str_t     agent_kind;    /* proved */
+    ngx_str_t     agent_claim;   /* proved or claimed */
+    ngx_str_t     addr;          /* the client's when the transaction began */
     uint32_t      rule;
     uint32_t      earlier;       /* rule that matched before an internal redirect */
     loc_conf_t   *conf;          /* of the last location that inspected */
@@ -102,7 +105,9 @@ typedef struct {
     unsigned      blocked:1;
     unsigned      headers_seen:1;
     unsigned      holding:1;
+    unsigned      begun:1;       /* inspection, not only a look at the agent */
     unsigned      verified:1;
+    unsigned      claimed:1;
     unsigned      decoy:1;
     unsigned      sending:1;     /* a decoy file, if no rule objects */
     unsigned      answered:1;    /* with one */
@@ -882,10 +887,23 @@ hide_path(ngx_http_request_t *r, ngx_str_t *uri, ngx_str_t *line)
 }
 
 
+static void
+copy_var(ngx_http_request_t *r, ctx_t *ctx, const char *name, ngx_str_t *out)
+{
+    u_char  buf[256];
+    int     n = tf_tx_get(ctx->tx, name, buf, sizeof(buf));
+
+    if (n > 0 && (out->data = ngx_pnalloc(r->pool, n)) != NULL) {
+        ngx_memcpy(out->data, buf, n);
+        out->len = n;
+    }
+}
+
+
 static ngx_int_t
 start(ngx_http_request_t *r, loc_conf_t *conf, ctx_t **out)
 {
-    u_char               id[NGX_INT64_LEN * 2 + 2], buf[256];
+    u_char               id[NGX_INT64_LEN * 2 + 2];
     ctx_t               *ctx;
     tf_str               s;
     ngx_int_t            n;
@@ -901,6 +919,7 @@ start(ngx_http_request_t *r, loc_conf_t *conf, ctx_t **out)
     }
     ctx->rules = conf->rules;
     ctx->mode = conf->mode;
+    ctx->addr = r->connection->addr_text;
     *out = ctx;
 
     ctx->tx = tf_tx_new(conf->rules, conf->mode == MODE_DETECT ? MODE_DETECT : conf->mode);
@@ -960,16 +979,10 @@ start(ngx_http_request_t *r, loc_conf_t *conf, ctx_t **out)
 #endif
         n = tf_tx_agent(ctx->tx, str(scheme), str(host), ngx_time());
         ctx->verified = (n == 1);
-        if (n == 1 || n == 2) {
-            n = tf_tx_get(ctx->tx, "agent_id", buf, sizeof(buf));
-            if (n > 0) {
-                ctx->agent.data = ngx_pnalloc(r->pool, n);
-                if (ctx->agent.data) {
-                    ngx_memcpy(ctx->agent.data, buf, n);
-                    ctx->agent.len = n;
-                }
-            }
-        }
+        ctx->claimed = (n == 3);
+        copy_var(r, ctx, "agent_id", &ctx->agent);
+        copy_var(r, ctx, "agent_kind", &ctx->agent_kind);
+        copy_var(r, ctx, "agent_claim", &ctx->agent_claim);
     }
 
     return NGX_OK;
@@ -1166,7 +1179,7 @@ inspect(ngx_http_request_t *r)
     u_char                    *copy = NULL;
     ngx_uint_t                 fresh = 0, pqc_log = 0, verified = 0, denied, trusted, reason = NO_REASON;
     loc_conf_t                *counted = NULL;
-    ngx_str_t                  agent = ngx_null_string;
+    ngx_str_t                  agent = ngx_null_string, kind = ngx_null_string, claim = ngx_null_string;
     ctx_t                     *ctx;
     size_t                     limit;
     tf_str                     body;
@@ -1201,6 +1214,14 @@ inspect(ngx_http_request_t *r)
         return NGX_DECLINED;
     }
 
+    if (ctx && !ctx->begun && (ctx->tx == NULL || ctx->rules != conf->rules || ctx->mode != conf->mode
+                               || ctx->addr.data != r->connection->addr_text.data || ctx->addr.len != r->connection->addr_text.len))
+    {
+        /* Begun for a variable, before nginx knew the location or the address. */
+        ctx_cleanup(ctx);
+        ctx = NULL;
+    }
+
     if (ctx == NULL || ctx->conf != conf) {
         denied = on_lists(r, conf, &trusted);
         if (denied) {
@@ -1233,6 +1254,8 @@ inspect(ngx_http_request_t *r)
         pqc_log = ctx->pqc_log;
         verified = ctx->verified;
         agent = ctx->agent;
+        kind = ctx->agent_kind;
+        claim = ctx->agent_claim;
         fetched_by = ctx->fetched_by;
         fetched_n = ctx->fetched_n;
         lured = ctx->lured;
@@ -1242,10 +1265,10 @@ inspect(ngx_http_request_t *r)
         ctx = NULL;
     }
 
-    if (ctx == NULL) {
-        if (start(r, conf, &ctx) != NGX_OK) {
-            return engine_failed(r, conf, ctx);
-        }
+    if (ctx == NULL && start(r, conf, &ctx) != NGX_OK) {
+        return engine_failed(r, conf, ctx);
+    }
+    if (!ctx->begun) {
         ctx->earlier = earlier;
         ctx->counted = counted;
         ctx->pqc_log = pqc_log;
@@ -1258,9 +1281,14 @@ inspect(ngx_http_request_t *r)
         if (verified && !ctx->verified) {
             ctx->verified = 1;
             ctx->agent = agent;
+            ctx->agent_kind = kind;
         }
-        fresh = 1;
+        if (ctx->agent_claim.len == 0) {
+            ctx->agent_claim = claim;
+        }
     }
+    fresh = !ctx->begun;
+    ctx->begun = 1;
     ctx->trusted = trusted;
     if (reason) {
         ctx->reason = reason;
@@ -1419,7 +1447,7 @@ header_filter(ngx_http_request_t *r)
         r->headers_out.location = h;
         ctx->redirect.len = 0;
     }
-    if (ctx == NULL || ctx->tx == NULL || ctx->blocked || ctx->answered || ctx->headers_seen || conf->rules == NULL) {
+    if (ctx == NULL || ctx->tx == NULL || !ctx->begun || ctx->blocked || ctx->answered || ctx->headers_seen || conf->rules == NULL) {
         return next_header_filter(r);
     }
     ctx->headers_seen = 1;
@@ -1589,7 +1617,7 @@ log_handler(ngx_http_request_t *r)
     uint32_t   rule;
 
     ctx = find_ctx(r);
-    if (ctx == NULL || ctx->tx == NULL) {
+    if (ctx == NULL || ctx->tx == NULL || !ctx->begun) {
         return NGX_OK;
     }
     if (!ctx->headers_seen) {
@@ -1618,7 +1646,7 @@ log_handler(ngx_http_request_t *r)
 
 /* ------------------------------------------------------------- variables */
 
-enum { VAR_ACTION, VAR_RULE, VAR_SCORE, VAR_AGENT, VAR_PQC, VAR_LOG, VAR_EVENT };
+enum { VAR_ACTION, VAR_RULE, VAR_SCORE, VAR_AGENT, VAR_KIND, VAR_CLAIM, VAR_PQC, VAR_LOG, VAR_EVENT };
 
 static ngx_str_t
 action(ctx_t *ctx)
@@ -1633,9 +1661,9 @@ action(ctx_t *ctx)
 static ngx_str_t
 agent(ctx_t *ctx)
 {
-    static ngx_str_t  invalid = ngx_string("invalid"), none = ngx_null_string;
+    static ngx_str_t  invalid = ngx_string("invalid"), claimed = ngx_string("claimed"), none = ngx_null_string;
 
-    return ctx->verified ? ctx->agent : ctx->agent.len ? invalid : none;
+    return ctx->verified ? ctx->agent : ctx->claimed ? claimed : ctx->agent.len ? invalid : none;
 }
 
 
@@ -1669,6 +1697,8 @@ event(ngx_http_request_t *r, ctx_t *ctx, ngx_str_t *out)
     e.action = str(action(ctx));
     e.reason = str(reasons[reason]);
     e.agent = str(agent(ctx));
+    e.agent_kind = str(ctx->agent_kind);
+    e.agent_claim = str(ctx->agent_claim);
     e.status = (int) (r->err_status ? r->err_status : r->headers_out.status);
     e.post_quantum = (int) ctx->pqc - 1;
     e.fetched_by = ctx->fetched_by;
@@ -1688,13 +1718,25 @@ event(ngx_http_request_t *r, ctx_t *ctx, ngx_str_t *out)
 static ngx_int_t
 variable(ngx_http_request_t *r, ngx_http_variable_value_t *v, uintptr_t data)
 {
-    int         n;
-    ctx_t      *ctx = find_ctx(r);
-    u_char     *p;
-    ngx_str_t   s = ngx_null_string;
-    tf_verdict  w;
+    int          n;
+    ctx_t       *ctx = find_ctx(r);
+    u_char      *p;
+    ngx_str_t    s = ngx_null_string;
+    loc_conf_t  *conf;
+    tf_verdict   w;
 
-    if (ctx == NULL || (ctx->tx == NULL && !ctx->blocked)) {
+    if (ctx == NULL && r == r->main && r->headers_out.status == 0
+        && (data == VAR_AGENT || data == VAR_KIND || data == VAR_CLAIM))
+    {
+        /* limit_req and the like come before inspection. */
+        conf = ngx_http_get_module_loc_conf(r, ngx_http_tripfuse_module);
+        if (conf->mode != MODE_OFF && conf->rules && conf->agents.len) {
+            (void) start(r, conf, &ctx);
+        }
+    }
+    if (ctx == NULL || (!ctx->blocked && (ctx->tx == NULL
+                                          || (!ctx->begun && data != VAR_AGENT && data != VAR_KIND && data != VAR_CLAIM))))
+    {
         v->not_found = 1;
         return NGX_OK;
     }
@@ -1737,6 +1779,12 @@ variable(ngx_http_request_t *r, ngx_http_variable_value_t *v, uintptr_t data)
     case VAR_AGENT:
         s = agent(ctx);
         break;
+    case VAR_KIND:
+        s = ctx->agent_kind;
+        break;
+    case VAR_CLAIM:
+        s = ctx->agent_claim;
+        break;
     case VAR_PQC:
         if (ctx->pqc) {
             s.data = (u_char *) (ctx->pqc == 2 ? "1" : "0");
@@ -1767,6 +1815,8 @@ add_variables(ngx_conf_t *cf)
         { ngx_string("tripfuse_rule"), VAR_RULE },
         { ngx_string("tripfuse_score"), VAR_SCORE },
         { ngx_string("tripfuse_agent"), VAR_AGENT },
+        { ngx_string("tripfuse_agent_kind"), VAR_KIND },
+        { ngx_string("tripfuse_agent_claim"), VAR_CLAIM },
         { ngx_string("tripfuse_pqc"), VAR_PQC },
         { ngx_string("tripfuse_log"), VAR_LOG },
         { ngx_string("tripfuse_event"), VAR_EVENT },

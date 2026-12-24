@@ -33,7 +33,7 @@ typedef struct {
 } tf_fetch;
 
 typedef struct {
-    tf_str  time, client, method, host, path, action, reason, agent;
+    tf_str  time, client, method, host, path, action, reason, agent, agent_kind, agent_claim;
     int     status;
     int     post_quantum;   /* 1 yes, 0 no, -1 unknown */
     const tf_fetch *fetched_by;  /* `when` in seconds before now */

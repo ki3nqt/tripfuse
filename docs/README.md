@@ -33,3 +33,4 @@
 | [9. Aim at enterprise sites with high traffic](adr/0009-enterprise-high-throughput.md) | Accepted |
 | [10. Carry a patched copy of the injection detector](adr/0010-patched-injection-detector.md) | Accepted |
 | [11. Decoy files with planted credentials, the same for every client](adr/0011-decoy-files.md) | Accepted |
+| [12. Keep what an agent proves apart from what it claims](adr/0012-kinds-of-agents.md) | Accepted |

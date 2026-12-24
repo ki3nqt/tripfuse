@@ -2,9 +2,19 @@
   "agents": [
     {
       "url": "https://signature-agent.test/.well-known/http-message-signatures-directory",
+      "kind": "assistant",
       "keys": [
         { "kty": "OKP", "crv": "Ed25519", "x": "JrQLj5P_89iXES9-vFgrIy29clF9CC_oPPsw3c5D0bs" }
       ]
+    },
+    {
+      "kind": "search",
+      "names": ["ExampleSearchBot"],
+      "networks": ["192.0.2.0/24", "2001:db8:1::/48"]
+    },
+    {
+      "kind": "training",
+      "names": ["ExampleTrainBot", "ExampleDatasetBot"]
     }
   ]
 }

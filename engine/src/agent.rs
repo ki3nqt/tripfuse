@@ -1,15 +1,23 @@
-//! Verified agents: Web Bot Auth (draft-ietf-webbotauth-httpsig-protocol-01)
+//! Who sent this request, as far as it can be proved, and what it only claims.
+//!
+//! Proof is a signature, or an address in one of the networks an agent is known
+//! to use. A name in User-Agent is a claim: anybody can write it.
+//!
+//! Signatures: Web Bot Auth (draft-ietf-webbotauth-httpsig-protocol-01)
 //! on top of HTTP Message Signatures (RFC 9421), Ed25519 only.
 //!
 //! Keys come from a file the operator controls. The engine never fetches a key
 //! directory: a worker must not make network calls because a request said so.
 
 use crate::body;
+use crate::lists::List;
+use aho_corasick::{AhoCorasick, MatchKind};
 use base64::engine::general_purpose::{GeneralPurpose, STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv6Addr};
 
 const B64: GeneralPurpose = STANDARD;
 
@@ -26,11 +34,41 @@ pub enum Agent {
     Verified(String),
     /// Claims an identity it cannot prove.
     Invalid(&'static str),
+    /// Names an agent for which there is no way to tell, or that did not sign.
+    Claimed(String),
+}
+
+/// An agent, and what it is for, in the operator's own words.
+#[derive(Debug, PartialEq)]
+pub struct Identity<'a> {
+    pub agent: Agent,
+    /// Proved. Empty if not.
+    pub kind: &'a str,
+    /// Proved or only claimed. Good for refusing, never for granting.
+    pub claim: &'a str,
+}
+
+#[derive(Default)]
+struct Entry {
+    url: String,
+    kind: String,
+    names: Vec<String>,
+    networks: Option<List>,
+}
+
+impl Entry {
+    fn label(&self) -> String {
+        if self.url.is_empty() { self.names[0].clone() } else { self.url.clone() }
+    }
 }
 
 pub struct Registry {
-    /// (agent URL, key thumbprint) -> key
-    keys: BTreeMap<(String, String), VerifyingKey>,
+    entries: Vec<Entry>,
+    /// (agent URL, key thumbprint) -> key and entry
+    keys: BTreeMap<(String, String), (VerifyingKey, usize)>,
+    /// All names, and the entry each belongs to.
+    names: AhoCorasick,
+    named: Vec<usize>,
     /// Longest accepted lifetime of a signature, in seconds.
     pub max_lifetime: i64,
 }
@@ -42,12 +80,14 @@ pub struct Request<'a> {
     pub path: &'a [u8],
     pub query: Option<&'a [u8]>,
     pub headers: &'a [(Vec<u8>, Vec<u8>)],
+    pub client: Option<IpAddr>,
 }
 
 impl Registry {
-    /// `{"agents":[{"url":"https://…","keys":[{"kty":"OKP","crv":"Ed25519","x":"…"}]}]}`
+    /// `{"agents":[{"url":"https://…","keys":[{"kty":"OKP","crv":"Ed25519","x":"…"}],
+    /// "kind":"…","names":["…"],"networks":["…"]}]}`
     pub fn from_json(text: &[u8]) -> Result<Registry, String> {
-        let mut urls: BTreeMap<String, String> = BTreeMap::new();
+        let mut agents: BTreeMap<String, Entry> = BTreeMap::new();
         let mut parts: BTreeMap<(String, String), BTreeMap<String, String>> = BTreeMap::new();
         for (path, value) in body::json(text, 8, 100_000)? {
             let path = String::from_utf8(path).map_err(|_| "agents: bad key")?;
@@ -58,19 +98,39 @@ impl Registry {
                     if !value.starts_with("https://") {
                         return Err(format!("agents: url must be https: {value}"));
                     }
-                    urls.insert(a.into(), value);
+                    agents.entry(a.into()).or_default().url = value;
+                }
+                ["json", "agents", a, "kind"] => {
+                    if value.is_empty() || value.len() > 32 || !value.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') {
+                        return Err(format!("agents: a kind is up to 32 of a-z, 0-9 and _: {value}"));
+                    }
+                    agents.entry(a.into()).or_default().kind = value;
+                }
+                ["json", "agents", a, "names", _] => {
+                    // Shorter ones would be found in ordinary browsers.
+                    if value.len() < 4 || !value.bytes().all(|b| b.is_ascii_graphic()) {
+                        return Err(format!("agents: a name has at least 4 letters and no blanks: {value}"));
+                    }
+                    agents.entry(a.into()).or_default().names.push(value);
+                }
+                ["json", "agents", a, "networks", _] => {
+                    agents.entry(a.into()).or_default().networks.get_or_insert_default().add(&value).map_err(|_| format!("agents: bad network {value}"))?;
                 }
                 ["json", "agents", a, "keys", k, field] => {
                     parts.entry((a.into(), k.into())).or_default().insert(field.into(), value);
                 }
                 // The arrays themselves
-                ["json", "agents"] | ["json", "agents", _, "keys"] => {}
+                ["json", "agents"] | ["json", "agents", _, "keys" | "names" | "networks"] => {}
                 _ => return Err(format!("agents: unexpected {path}")),
             }
         }
+        let (places, entries): (Vec<String>, Vec<Entry>) = agents.into_iter().unzip();
         let mut keys = BTreeMap::new();
         for ((a, _), f) in parts {
-            let url = urls.get(&a).ok_or("agents: keys without a url")?;
+            let place = places.binary_search(&a).ok();
+            let Some((place, url)) = place.map(|p| (p, &entries[p].url)).filter(|p| !p.1.is_empty()) else {
+                return Err("agents: keys without a url".into());
+            };
             let get = |n: &str| f.get(n).map_or("", String::as_str);
             if get("kty") != "OKP" || get("crv") != "Ed25519" {
                 return Err(format!("agents: {url}: only Ed25519 keys are supported"));
@@ -81,33 +141,73 @@ impl Registry {
             let key = VerifyingKey::from_bytes(&raw).map_err(|_| format!("agents: {url}: bad key"))?;
             // RFC 8037 appendix A.3
             let print = Sha256::digest(format!(r#"{{"crv":"Ed25519","kty":"OKP","x":"{x}"}}"#));
-            keys.insert((url.clone(), URL_SAFE_NO_PAD.encode(print)), key);
+            keys.insert((url.clone(), URL_SAFE_NO_PAD.encode(print)), (key, place));
         }
-        Ok(Registry { keys, max_lifetime: 86_400 })
+        for e in &entries {
+            if e.url.is_empty() && e.names.is_empty() {
+                return Err("agents: an agent needs a url with keys, or names".into());
+            }
+            // Networks alone say nothing: people may use the same ones.
+            if e.networks.is_some() && e.names.is_empty() {
+                return Err(format!("agents: {}: networks without names", e.label()));
+            }
+        }
+        let (all, named): (Vec<&str>, Vec<usize>) = entries.iter().enumerate()
+            .flat_map(|(i, e)| e.names.iter().map(move |n| (n.as_str(), i))).unzip();
+        let names = AhoCorasick::builder().ascii_case_insensitive(true).match_kind(MatchKind::LeftmostLongest)
+            .build(&all).map_err(|e| format!("agents: {e}"))?;
+        Ok(Registry { entries, keys, names, named, max_lifetime: 86_400 })
     }
 
-    pub fn identify(&self, req: &Request, now: i64) -> Agent {
+    pub fn identify(&self, req: &Request, now: i64) -> Identity<'_> {
+        let claimed = self.claimed(req);
+        let claim = claimed.map_or("", |e| &e.kind[..]);
+        let (agent, e) = match self.signed(req, now) {
+            Ok(Some((url, e))) => (Agent::Verified(url), &self.entries[e]),
+            Err(why) => return Identity { agent: Agent::Invalid(why), kind: "", claim },
+            Ok(None) => match claimed {
+                None => return Identity { agent: Agent::Anonymous, kind: "", claim },
+                Some(e) => match (&e.networks, req.client.map(mapped)) {
+                    (Some(n), Some(ip)) if n.has(ip) => (Agent::Verified(e.label()), e),
+                    (Some(_), _) => return Identity { agent: Agent::Invalid("address does not belong to this agent"), kind: "", claim },
+                    (None, _) => return Identity { agent: Agent::Claimed(e.label()), kind: "", claim },
+                },
+            },
+        };
+        Identity { agent, kind: &e.kind, claim: &e.kind }
+    }
+
+    /// The agent whose name is in User-Agent.
+    fn claimed(&self, req: &Request) -> Option<&Entry> {
+        req.headers.iter().filter(|h| h.0.eq_ignore_ascii_case(b"user-agent")).find_map(|(_, v)| {
+            let word = |b: Option<&u8>| b.is_some_and(u8::is_ascii_alphanumeric);
+            self.names.find_iter(v).find(|m| !word(m.start().checked_sub(1).and_then(|i| v.get(i))) && !word(v.get(m.end())))
+        }).map(|m| &self.entries[self.named[m.pattern().as_usize()]])
+    }
+
+    /// The agent that signed this request, if any did.
+    fn signed(&self, req: &Request, now: i64) -> Result<Option<(String, usize)>, &'static str> {
         let (Some(input), Some(sigs)) = (header(req, "signature-input"), header(req, "signature")) else {
-            return Agent::Anonymous;
+            return Ok(None);
         };
         let (Some(input), Some(sigs)) = (dictionary(&input), dictionary(&sigs)) else {
-            return Agent::Invalid("signature headers cannot be parsed");
+            return Err("signature headers cannot be parsed");
         };
-        let mut result = Agent::Anonymous;
+        let mut result = Ok(None);
         for (label, raw) in input.iter().take(4) {
             let Some(params) = Params::parse(raw) else { continue };
             if params.text("tag") != Some("web-bot-auth") {
                 continue;
             }
             match self.check(req, label, raw, &params, &sigs, now) {
-                Ok(url) => return Agent::Verified(url),
-                Err(e) => result = Agent::Invalid(e),
+                Ok(agent) => return Ok(Some(agent)),
+                Err(e) => result = Err(e),
             }
         }
         result
     }
 
-    fn check(&self, req: &Request, label: &str, raw: &str, p: &Params, sigs: &[(String, String)], now: i64) -> Result<String, &'static str> {
+    fn check(&self, req: &Request, label: &str, raw: &str, p: &Params, sigs: &[(String, String)], now: i64) -> Result<(String, usize), &'static str> {
         let created = p.number("created").ok_or("no created time")?;
         let expires = p.number("expires").ok_or("no expiry time")?;
         if created > now + 60 || expires <= now || expires <= created {
@@ -130,7 +230,7 @@ impl Registry {
         let url = agents.iter().find(|a| a.0 == label).and_then(|a| unquote(&a.1)).ok_or("bad signature-agent")?;
         let keyid = p.text("keyid").ok_or("no key id")?;
         // Look the key up before any signature arithmetic.
-        let key = self.keys.get(&(url.clone(), keyid.to_string())).ok_or("agent or key is not registered")?;
+        let (key, entry) = self.keys.get(&(url.clone(), keyid.to_string())).ok_or("agent or key is not registered")?;
         let sig = sigs.iter().find(|s| s.0 == label)
             .and_then(|s| s.1.strip_prefix(':')?.strip_suffix(':')).and_then(|s| B64.decode(s).ok())
             .and_then(|s| Signature::from_slice(&s).ok()).ok_or("bad signature value")?;
@@ -171,7 +271,14 @@ impl Registry {
         base.extend_from_slice(b"\"@signature-params\": ");
         base.extend_from_slice(raw.as_bytes());
         key.verify_strict(&base, &sig).map_err(|_| "signature does not match")?;
-        Ok(url)
+        Ok((url, *entry))
+    }
+}
+
+fn mapped(ip: IpAddr) -> Ipv6Addr {
+    match ip {
+        IpAddr::V4(a) => a.to_ipv6_mapped(),
+        IpAddr::V6(a) => a,
     }
 }
 
@@ -299,8 +406,8 @@ mod tests {
         let h = |a: &str, b: &str| (a.as_bytes().to_vec(), b.as_bytes().to_vec());
         reg.identify(&Request {
             method: b"GET", scheme: b"https", authority: authority.as_bytes(), path: b"/", query: None,
-            headers: &[h("Signature-Input", input), h("Signature-Agent", agent), h("Signature", sig)],
-        }, now)
+            headers: &[h("Signature-Input", input), h("Signature-Agent", agent), h("Signature", sig)], client: None,
+        }, now).agent
     }
 
     #[test]
@@ -349,6 +456,33 @@ mod tests {
             assert!(matches!(run(&reg, "example.com", &i, agent, &s, NOW), Agent::Invalid(_)), "{comps}");
         }
         assert_eq!(run(&reg, "example.com", "s1=(\"@authority\");created=1", agent, &s, NOW), Agent::Anonymous);
+    }
+
+    #[test]
+    fn a_name_is_a_claim_and_an_address_is_proof() {
+        let reg = Registry::from_json(br#"{"agents":[
+            {"kind":"training","names":["GPTBot","Other-Bot"],"networks":["192.0.2.0/24","2001:db8::/32"]},
+            {"kind":"search","names":["Otherbot"]}, {"names":["Otherbot-Image"],"kind":"pictures"},
+            {"url":"https://a.test","kind":"assistant","names":["A-User"],"keys":[]}]}"#).unwrap();
+        let who = |ua: &str, ip: &str| {
+            let i = reg.identify(&Request { method: b"GET", scheme: b"https", authority: b"x", path: b"/", query: None,
+                headers: &[(b"user-agent".to_vec(), ua.as_bytes().to_vec())], client: ip.parse().ok() }, NOW);
+            let state = match &i.agent { Agent::Anonymous => "none", Agent::Verified(_) => "verified", Agent::Invalid(_) => "invalid", Agent::Claimed(_) => "claimed" };
+            format!("{state} {}/{}", i.kind, i.claim)
+        };
+        for (ua, ip, want) in [
+            ("Mozilla/5.0 (compatible; GPTBot/1.2; +https://x)", "192.0.2.7", "verified training/training"),
+            ("gptbot", "2001:db8::1", "verified training/training"), ("GPTBot", "::ffff:192.0.2.7", "verified training/training"),
+            ("GPTBot", "198.51.100.1", "invalid /training"), ("GPTBot", "", "invalid /training"),
+            ("Mozilla/5.0 Firefox/140.0", "192.0.2.7", "none /"), ("NotGPTBotty", "192.0.2.7", "none /"), ("xGPTBot GPTBot", "192.0.2.7", "verified training/training"),
+            ("Otherbot/2", "192.0.2.7", "claimed /search"), ("Otherbot-Image/1", "192.0.2.7", "claimed /pictures"), ("A-User/1.0", "192.0.2.7", "claimed /assistant"),
+        ] {
+            assert_eq!(who(ua, ip), want, "{ua} {ip}");
+        }
+        for bad in [r#"{"names":["abc"]}"#, r#"{"names":["a bcd"]}"#, r#"{"kind":"x"}"#, r#"{"networks":["192.0.2.0/24"],"url":"https://a.test"}"#,
+            r#"{"names":["Otherbot"],"networks":["192.0.2.0/33"]}"#, r#"{"names":["Otherbot"],"kind":"Search bot"}"#, r#"{"names":["Otherbot"],"keys":[{"x":"y"}]}"#] {
+            assert!(Registry::from_json(format!(r#"{{"agents":[{bad}]}}"#).as_bytes()).is_err(), "{bad}");
+        }
     }
 
     #[test]

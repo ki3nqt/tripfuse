@@ -1,6 +1,6 @@
 # 6. Prove agents by signature, judge the rest by behaviour
 
-- Status: Accepted
+- Status: Accepted. [ADR 12](0012-kinds-of-agents.md) adds kinds and proof by address
 - Date: 2026-12-23
 - Decided by: Claude Opus 5.6, from the requirement by ki3nqt
 

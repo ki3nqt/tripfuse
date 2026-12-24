@@ -248,8 +248,9 @@ pub unsafe extern "C" fn tf_tx_get(t: *mut CTx, name: *const c_char, buf: *mut u
         n as c_int
     })
 }
-/// Checks a Web Bot Auth signature and sets tx.agent and tx.agent_id.
-/// Returns 0 anonymous, 1 verified, 2 invalid.
+/// Finds out who sent the request, and sets tx.agent, tx.agent_id,
+/// tx.agent_kind and tx.agent_claim.
+/// Returns 0 anonymous, 1 verified, 2 invalid, 3 claimed.
 #[no_mangle]
 pub unsafe extern "C" fn tf_tx_agent(t: *mut CTx, scheme: Str, authority: Str, now: i64) -> c_int {
     with(t, |t| {
@@ -258,14 +259,18 @@ pub unsafe extern "C" fn tf_tx_agent(t: *mut CTx, scheme: Str, authority: Str, n
             Some(i) => (&t.uri[..i], Some(&t.uri[i + 1..])),
             None => (&t.uri[..], None),
         };
-        let req = Request { method: &t.method, scheme: scheme.get(), authority: authority.get(), path, query, headers: &t.headers };
-        let (code, name, id) = match reg.identify(&req, now) {
+        let req = Request { method: &t.method, scheme: scheme.get(), authority: authority.get(), path, query, headers: &t.headers, client: t.tx.remote() };
+        let who = reg.identify(&req, now);
+        let (code, name, id) = match who.agent {
             Agent::Anonymous => (0, "none", String::new()),
             Agent::Verified(url) => (1, "verified", url),
             Agent::Invalid(why) => (2, "invalid", why.to_string()),
+            Agent::Claimed(label) => (3, "claimed", label),
         };
         t.tx.set_tx("agent", name.as_bytes());
         t.tx.set_tx("agent_id", id.as_bytes());
+        t.tx.set_tx("agent_kind", who.kind.as_bytes());
+        t.tx.set_tx("agent_claim", who.claim.as_bytes());
         code
     })
 }
@@ -433,6 +438,8 @@ pub struct Event {
     action: Str,
     reason: Str,
     agent: Str,
+    agent_kind: Str,
+    agent_claim: Str,
     status: c_int,
     post_quantum: c_int, // 1 yes, 0 no, -1 unknown
     fetched_by: *const Fetch,
@@ -468,6 +475,8 @@ fn event(e: &Event, tx: Option<&Tx>, hits: usize) -> String {
         json(&mut o, "action", e.action.get(), 32);
         json(&mut o, "reason", e.reason.get(), 32);
         json(&mut o, "agent", e.agent.get(), 200);
+        json(&mut o, "agent_kind", e.agent_kind.get(), 32);
+        json(&mut o, "agent_claim", e.agent_claim.get(), 32);
     }
     if e.post_quantum >= 0 {
         let _ = write!(o, "\"post_quantum\":{},", e.post_quantum != 0);

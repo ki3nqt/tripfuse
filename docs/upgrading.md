@@ -1,5 +1,12 @@
 # Upgrading
 
+## After the kinds of agents of 2026-12-24
+
+- `TX:agent` and `$tripfuse_agent` can be `claimed`, and `invalid` also stands for a name from the wrong address. Both need `names` in the file of agents, so nothing changes with an old file.
+- `$tripfuse_agent` is known before inspection, for example to `limit_req`.
+- With `tripfuse_decoy_file`, rules see `/` only in place of the path itself. The query and what comes around the path stay visible, and a path written in another way, such as `/%2eenv`, is not hidden.
+- If you call the C interface yourself: `tf_event` has two more strings, and `tf_tx_agent` can return 3.
+
 ## After the decoy files of 2026-12-23
 
 - **Restart nginx, do not only reload it.** The tracker zone has a new layout, and a reload keeps the old memory.

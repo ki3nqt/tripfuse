@@ -85,7 +85,7 @@ server {
 | `tripfuse_rules 'TEXT'` | Rules written in the nginx configuration |
 | `tripfuse_fail_open on \| off` | Pass requests if the engine fails. Default `off` |
 | `tripfuse_time_limit TIME` | Processor time for inspecting one request, over all phases. Default `250ms`, `0` for no limit. A request that needs more is refused, and in `detect` mode reported, with the reason `time`. After an internal redirect, time already spent counts; the limit of the new location applies if its rules or mode differ |
-| `tripfuse_agents FILE` | Accepted agents and their Ed25519 keys, [example](examples/agents.json) |
+| `tripfuse_agents FILE` | Known agents: their keys, names, networks and kinds, see [below](#kinds-of-agents) |
 | `tripfuse_decoy PATH ...` | Paths nobody should open. The answer is 404 and the client is held |
 | `tripfuse_decoy_file PATH FILE` | A decoy that answers with the content of FILE and planted credentials, see [below](#decoy-files). In `http` and `server` |
 | `tripfuse_decoy_secret FILE` | Secret from which planted credentials are made, at least 32 characters. Further lines hold earlier secrets that are still recognised |
@@ -95,7 +95,7 @@ server {
 | `tripfuse_tracker zone=NAME [window=60s] [paths=60] [errors=30] [hits=5] [hold=10m] \| off` | Hold a client when two of the three limits are reached |
 | `tripfuse_pqc off \| log \| require` | Policy for post-quantum key exchange |
 
-Variables for logs: `$tripfuse_action`, `$tripfuse_rule`, `$tripfuse_score`, `$tripfuse_agent`, `$tripfuse_pqc`, `$tripfuse_event`, `$tripfuse_log`. Variables for rules: `TX:agent`, `TX:agent_id`, `TX:tls_group`, `TX:pqc`, `TX:decoy`, `TX:decoy_credential`, `TX:client_paths`, `TX:client_errors`, `TX:client_hits`.
+Variables for logs: `$tripfuse_action`, `$tripfuse_rule`, `$tripfuse_score`, `$tripfuse_agent`, `$tripfuse_agent_kind`, `$tripfuse_agent_claim`, `$tripfuse_pqc`, `$tripfuse_event`, `$tripfuse_log`. Variables for rules: `TX:agent`, `TX:agent_id`, `TX:agent_kind`, `TX:agent_claim`, `TX:tls_group`, `TX:pqc`, `TX:decoy`, `TX:decoy_credential`, `TX:client_paths`, `TX:client_errors`, `TX:client_hits`.
 
 ### Events for other systems
 
@@ -110,7 +110,40 @@ access_log logs/tripfuse.json tripfuse_json buffer=64k flush=1s if=$tripfuse_log
 {"time":"2026-01-01T12:00:00+00:00","client":"192.0.2.1","method":"GET","host":"shop.example","path":"/a","status":403,"action":"blocked","reason":"rule","score":5,"rules":[{"id":942100,"in":"ARGS:q"}],"rules_total":2}
 ```
 
-`action` is `blocked`, `detected`, `passed` or `answered` (with a decoy file). `reason` is `rule`, `denied` (deny list), `decoy`, `decoy_credential`, `held`, `key_exchange`, `size`, `time` or `error`. `agent` and `post_quantum` appear when known. The event names the places where rules matched instead of the values, and leaves out the query, because both can hold personal data. Names of parameters, cookies and paths come from the client, though: a cookie sent without a name appears with its text as the name. At most 16 rules are listed; `rules_total` has the full number. Use `escape=none`: the object is escaped already.
+`action` is `blocked`, `detected`, `passed` or `answered` (with a decoy file). `reason` is `rule`, `denied` (deny list), `decoy`, `decoy_credential`, `held`, `key_exchange`, `size`, `time` or `error`. `agent`, `agent_kind`, `agent_claim` and `post_quantum` appear when known. The event names the places where rules matched instead of the values, and leaves out the query, because both can hold personal data. Names of parameters, cookies and paths come from the client, though: a cookie sent without a name appears with its text as the name. At most 16 rules are listed; `rules_total` has the full number. Use `escape=none`: the object is escaped already.
+
+### Kinds of agents
+
+`tripfuse_agents` names a file with the agents you know and what they are for, [example](examples/agents.json). The words for `kind` are yours.
+
+```json
+{ "agents": [
+  { "kind": "assistant", "names": ["ExampleHelper"], "networks": ["192.0.2.0/24"] },
+  { "kind": "training",  "names": ["ExampleTrainBot"] } ] }
+```
+
+| `TX:agent` | When | `TX:agent_kind` | `TX:agent_claim` |
+|---|---|---|---|
+| `verified` | A valid signature, or the name in `User-Agent` and an address in `networks` | the kind | the kind |
+| `invalid` | A wrong signature, or the name from an address outside `networks` | empty | the kind it claims |
+| `claimed` | The name, for an agent without `networks` | empty | the kind it claims |
+| `none` | Anything else, people included | empty | empty |
+
+**Refuse by claim, grant by kind.** Anybody can write any name into `User-Agent`:
+
+```nginx
+# Crawlers for training data stay out, assistants get one page per second.
+map $tripfuse_agent_kind $assistant { default ""; assistant $binary_remote_addr; }
+limit_req_zone $assistant zone=assistants:1m rate=1r/s;
+
+server {
+    tripfuse_agents /etc/tripfuse/agents.json;
+    tripfuse_rules  'SecRule TX:agent_claim "@streq training" "id:210010,phase:1,deny,status:403,log"';
+    limit_req zone=assistants burst=5;
+}
+```
+
+No list of agents comes with tripfuse, and it never loads one: use what the operators of the agents publish, and keep it up to date. A crawler that hides its name is not found this way, only by its behaviour. Reasons are in [ADR 12](docs/adr/0012-kinds-of-agents.md).
 
 ### Decoy files
 

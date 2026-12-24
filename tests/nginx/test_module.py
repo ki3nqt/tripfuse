@@ -539,6 +539,48 @@ SecRule TX:agent_id "@streq https://agent.test" "id:41,phase:1,pass,nolog,setvar
         self.assertEqual(self.curl("/.env", *self.signed(path="/")), "401")
         self.assertEqual(self.curl("/a?f=.env"), "402")
 
+    KINDS = [{"kind": "training", "names": ["TrainBot"], "networks": ["192.0.2.0/24"]}, {"kind": "assistant", "names": ["HelpBot"], "networks": ["198.51.100.0/24"]}]
+
+    def test_kinds_are_proved_or_claimed(self):
+        agents = json.loads((self.dir / "agents.json").read_text())["agents"]
+        agents[0]["kind"] = "partner"
+        (self.dir / "agents.json").write_text(json.dumps({"agents": agents + self.KINDS}))
+        self.start(http=Events.HTTP.format(dir=self.dir) + ' log_format k "$tripfuse_agent|$tripfuse_agent_kind|$tripfuse_agent_claim"; access_log %s/kinds.log k;' % self.dir,
+                   location="tripfuse on; tripfuse_rules_file rules.conf; tripfuse_agents agents.json;",
+                   rules=BASE + 'SecRule TX:agent_claim "@streq training" "id:43,phase:1,deny,status:402"\nSecRule TX:agent "@streq claimed" "id:44,phase:1,deny,status:401"\n')
+        as_client = lambda ip, ua, *args: self.curl("/", "-H", f"X-Real-IP: {ip}", "-A", ua, *args)
+        self.assertEqual([as_client("192.0.2.1", "Mozilla/5.0 (compatible; TrainBot/1.0)"), as_client("203.0.113.1", "TrainBot"), as_client("198.51.100.1", "HelpBot"),
+                          as_client("203.0.113.1", "HelpBot"), as_client("203.0.113.1", "Firefox"), as_client("203.0.113.1", "Firefox", *self.signed())],
+                         ["402", "402", "200", "200", "200", "200"])
+        self.assertEqual(self.log("kinds.log").splitlines(), ["TrainBot|training|training", "invalid|-|training", "HelpBot|assistant|assistant",
+                                                              "invalid|-|assistant", "-|-|-", "https://agent.test|partner|partner"])
+        self.assertEqual([(e.get("agent"), e.get("agent_kind"), e["agent_claim"]) for e in Events.events(self)], [("TrainBot", "training", "training"), ("invalid", None, "training")])
+
+    def test_kind_is_known_to_limits_that_come_before_inspection(self):
+        (self.dir / "agents.json").write_text(json.dumps({"agents": self.KINDS}))
+        self.start(http="set_real_ip_from 127.0.0.1; real_ip_header X-Real-IP; map $tripfuse_agent_kind $slow { default ''; assistant $binary_remote_addr; } limit_req_zone $slow zone=s:1m rate=1r/m;",
+                   location="tripfuse on; tripfuse_rules_file rules.conf; tripfuse_agents agents.json; limit_req zone=s;",
+                   server="set $early $tripfuse_agent_kind; location /other { rewrite ^ /x; }")
+        as_client = lambda ip, ua, path="/", *args: self.curl(path, "-H", f"X-Real-IP: {ip}", "-A", ua, *args)
+        self.assertEqual([as_client("198.51.100.1", "HelpBot") for _ in range(3)], ["200", "503", "503"])
+        self.assertEqual([as_client("203.0.113.1", "HelpBot") for _ in range(3)], ["200"] * 3)
+        # What was begun early is inspected all the same.
+        self.assertEqual(as_client("203.0.113.1", "HelpBot", "/?a=attack"), "403")
+        self.assertEqual(as_client("203.0.113.1", "HelpBot", "/other?a=attack"), "403")
+        self.assertEqual(as_client("203.0.113.1", "HelpBot", "/other", "-d", "a=attack"), "403")
+        self.assertEqual(self.log("access.log").splitlines()[1].split()[1], "-")
+
+    def test_early_look_does_not_decide_for_another_location_or_address(self):
+        (self.dir / "agents.json").write_text(json.dumps({"agents": self.KINDS}))
+        (self.dir / "server.conf").write_text("SecRuleEngine On\n")
+        self.start(rules=BASE + 'SecRule TX:agent_kind "@streq assistant" "id:45,phase:1,deny,status:402"\n',
+                   server="tripfuse on; tripfuse_rules_file server.conf; tripfuse_agents agents.json; set $early $tripfuse_agent;",
+                   location="set_real_ip_from 127.0.0.1; real_ip_header X-Real-IP; tripfuse_rules_file rules.conf; add_header X-Early $early always;")
+        out = self.curl("/", "-i", "-H", "X-Real-IP: 198.51.100.1", "-A", "HelpBot", code=False)
+        self.assertIn(" 402 ", out[:20])
+        self.assertIn("X-Early: invalid", out)
+        self.assertEqual(self.curl("/?a=attack", "-A", "HelpBot"), "403")
+
     def test_verified_agent_stays_verified_on_an_error_page(self):
         """The error page has rules without agents, so it starts anew."""
         (self.dir / "html").mkdir()
