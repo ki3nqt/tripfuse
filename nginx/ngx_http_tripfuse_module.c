@@ -95,6 +95,7 @@ typedef struct {
     ngx_uint_t    reason;
     tf_fetch     *fetched_by;
     ngx_uint_t    fetched_n;
+    ngx_msec_t    time_limit;
     unsigned      request_done:1;
     unsigned      waiting_body:1;
     unsigned      body_read:1;
@@ -684,7 +685,7 @@ run_phase(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx, int phase)
         if (!ctx->late) {
             ctx->late = 1;
             ngx_log_error(NGX_LOG_WARN, r->connection->log, 0, "tripfuse: inspection took longer than %M ms, request %s",
-                          conf->time_limit, rc == TF_STOP ? "refused" : "passed on without the rest of it");
+                          ctx->time_limit, rc == TF_STOP ? "refused" : "passed on without the rest of it");
         }
         if (ctx->reason == NO_REASON) {
             ctx->reason = REASON_TIME;
@@ -844,6 +845,43 @@ new_ctx(ngx_http_request_t *r)
 }
 
 
+/* Rules against paths like /.env must not keep the decoy file from being read,
+ * so they see / in its place. All others apply, as they do to a real file, and
+ * to everything around the path. A path in disguise, such as /a/../.env, is
+ * left as it is. */
+static ngx_int_t
+hide_path(ngx_http_request_t *r, ngx_str_t *uri, ngx_str_t *line)
+{
+    u_char     *p;
+    size_t      before, after = r->http_protocol.len ? r->http_protocol.len + 1 : 0;
+    ngx_str_t   raw = r->unparsed_uri;
+
+    if (raw.len < r->uri.len || ngx_strncmp(raw.data, r->uri.data, r->uri.len) != 0
+        || (raw.len > r->uri.len && raw.data[r->uri.len] != '?' && raw.data[r->uri.len] != '#')
+        || line->len < raw.len + after)
+    {
+        return NGX_OK;
+    }
+    before = line->len - raw.len - after;
+    if (ngx_memcmp(line->data + before, raw.data, raw.len) != 0) {
+        return NGX_OK;
+    }
+
+    p = ngx_pnalloc(r->pool, line->len + 1);
+    if (p == NULL) {
+        return NGX_ERROR;
+    }
+    uri->data = p + before;
+    uri->len = 1 + raw.len - r->uri.len;
+    ngx_memcpy(p, line->data, before);
+    p[before] = '/';
+    ngx_memcpy(p + before + 1, line->data + before + r->uri.len, line->len - before - r->uri.len);
+    line->len = line->len - r->uri.len + 1;
+    line->data = p;
+    return NGX_OK;
+}
+
+
 static ngx_int_t
 start(ngx_http_request_t *r, loc_conf_t *conf, ctx_t **out)
 {
@@ -881,21 +919,10 @@ start(ngx_http_request_t *r, loc_conf_t *conf, ctx_t **out)
     }
     tf_tx_connection(ctx->tx, str(r->connection->addr_text), (uint16_t) ngx_inet_get_port(r->connection->sockaddr),
                      (uint16_t) ngx_inet_get_port(r->connection->local_sockaddr), s);
-    if (conf->planted && conf->mode == MODE_ON && tf_decoys_find(conf->planted, str(r->uri), &file)) {
-        /* Rules against paths like /.env must not keep the decoy from being
-         * read. All others apply, as they do to a real file. */
-        uri.len = r->args.len ? r->args.len + 2 : 1;
-        uri.data = ngx_pnalloc(r->pool, uri.len);
-        if (uri.data == NULL) {
-            return NGX_ERROR;
-        }
-        ngx_sprintf(uri.data, r->args.len ? "/?%V" : "/", &r->args);
-        line.data = ngx_pnalloc(r->pool, r->method_name.len + uri.len + r->http_protocol.len + 2);
-        if (line.data == NULL) {
-            return NGX_ERROR;
-        }
-        line.len = ngx_sprintf(line.data, r->http_protocol.len ? "%V %V %V" : "%V %V",
-                               &r->method_name, &uri, &r->http_protocol) - line.data;
+    if (conf->planted && conf->mode == MODE_ON && tf_decoys_find(conf->planted, str(r->uri), &file)
+        && hide_path(r, &uri, &line) != NGX_OK)
+    {
+        return NGX_ERROR;
     }
     tf_tx_request_line(ctx->tx, str(r->method_name), str(uri), str(r->http_protocol), str(line));
     tf_tx_signed_uri(ctx->tx, str(r->unparsed_uri));
@@ -1146,7 +1173,7 @@ inspect(ngx_http_request_t *r)
     uint32_t                   earlier = 0;
     uint64_t                   spent = 0;
     tf_fetch                  *fetched_by = NULL;
-    ngx_uint_t                 fetched_n = 0;
+    ngx_uint_t                 fetched_n = 0, lured = 0;
     ngx_int_t                  rc;
     loc_conf_t                *conf;
     ngx_http_core_loc_conf_t  *clcf;
@@ -1208,6 +1235,7 @@ inspect(ngx_http_request_t *r)
         agent = ctx->agent;
         fetched_by = ctx->fetched_by;
         fetched_n = ctx->fetched_n;
+        lured = ctx->lured;
         write_log(r, ctx);
         spent = tf_tx_time_spent(ctx->tx);
         ctx_cleanup(ctx);
@@ -1223,6 +1251,8 @@ inspect(ngx_http_request_t *r)
         ctx->pqc_log = pqc_log;
         ctx->fetched_by = fetched_by;
         ctx->fetched_n = fetched_n;
+        ctx->lured = lured;
+        ctx->time_limit = conf->time_limit;
         tf_tx_add_time(ctx->tx, spent);
         tf_tx_limit_time(ctx->tx, conf->time_limit);
         if (verified && !ctx->verified) {

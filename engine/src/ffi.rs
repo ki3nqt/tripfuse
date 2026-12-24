@@ -475,6 +475,9 @@ fn event(e: &Event, tx: Option<&Tx>, hits: usize) -> String {
     if let Some(tx) = tx {
         if !tx.used.names.is_empty() {
             let _ = write!(o, "\"planted\":[\"{}\"],", tx.used.names.join("\",\""));
+        }
+        // Known from before an internal redirect, perhaps, and not seen again.
+        if !tx.used.names.is_empty() || e.fetched_n > 0 {
             // SAFETY: as above.
             let from = if e.fetched_by.is_null() { &[] } else { unsafe { std::slice::from_raw_parts(e.fetched_by, e.fetched_n) } };
             o.push_str("\"fetched_by\":[");

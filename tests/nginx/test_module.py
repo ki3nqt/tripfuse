@@ -824,6 +824,31 @@ class DecoyFiles(Base):
             self.assertEqual(self.as_client("192.0.2.9", f"/p{i}?k={key}"), "403")
         self.assertEqual(self.as_client("192.0.2.9"), "200")
 
+    def test_only_the_path_of_a_decoy_file_is_hidden_from_rules(self):
+        self.begin(rules=BASE + 'SecRule REQUEST_URI_RAW|REQUEST_LINE "@rx zzz|\\.\\." "id:52,phase:1,deny,status:401"\nSecRule REQUEST_URI_RAW|REQUEST_LINE "@contains .env" "id:53,phase:1,deny,status:402"\n')
+        key = self.fetch()["API_KEY"]
+        def raw(target):
+            with socket.create_connection(("127.0.0.1", self.port)) as c:
+                c.sendall(f"GET {target} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".encode())
+                return int(c.makefile("rb").readline().split()[1])
+        for target, status in (("/.env", 200), ("/.env?a=b", 200), ("/.env#top", 200), ("http://x/.env", 200), ("/.env#zzz", 401), ("http://zzz/.env", 401),
+                               ("/a/../.env", 401), ("/%2eenv", 200), (f"/.env#{key}", 403)):
+            self.assertEqual(raw(target), status, target)
+
+    def test_a_redirect_does_not_forget_that_somebody_else_sent_it(self):
+        (self.dir / "nobody.conf").write_text("SecRuleEngine On\nSecRequestBodyAccess Off\n")
+        detect = "tripfuse detect; tripfuse_tracker zone=t paths=5 errors=5 hold=60s;"
+        self.begin(server=f"""
+            location /trial {{ {detect} tripfuse_rules_file rules.conf; rewrite ^/trial(.*)$ /missing$1 break; proxy_pass http://127.0.0.1:{self.backend.server_port}; proxy_intercept_errors on; error_page 404 /e.html; }}
+            location = /e.html {{ {detect} tripfuse_rules_file nobody.conf; root html; }}""")
+        (self.dir / "html/e.html").write_text("none")
+        key = self.fetch("192.0.2.1")["API_KEY"]
+        for i in range(12):
+            self.assertEqual(self.as_client("192.0.2.9", f"/trial/{i}", "-d", "p=" + key), "404")
+        self.assertNotIn("machine-like probing", self.log())
+        used = self.events()[-1]
+        self.assertEqual((used["reason"], [f["client"] for f in used["fetched_by"]]), ("decoy_credential", ["192.0.2.1"]))
+
     def test_attacks_and_held_clients_get_the_same_answer_as_elsewhere(self):
         proxy = f"proxy_pass http://127.0.0.1:{self.backend.server_port};"
         self.begin(server=f"error_page 403 @err; location @err {{ {proxy} }}")
