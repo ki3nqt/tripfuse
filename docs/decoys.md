@@ -39,7 +39,7 @@ Answers to attacks are worth having if
 
 ## Results
 
-2026-12-24, nginx 1.30.9, CRS 4.32.0, module at `ab47306`, five runs of each. A range is the lowest and the highest run.
+2026-12-24, nginx 1.30.9, CRS 4.32.0, module at `b28a850`, five runs of each. A range is the lowest and the highest run.
 
 **When is a client singled out?** Requests before one touches a decoy or is held:
 
@@ -49,7 +49,7 @@ Answers to attacks are worth having if
 | `404 decoys` | 0 to 31 | 8 to 145 |
 | `files + refuse` | 30 to 33 | 32 to 271 |
 
-This is not how long the scan stays unnoticed. In 12 later runs (module at `203b644`) a rule matched one of the first seven requests, whatever the defence, and the rules alone refuse more than half of the scan. A rule says that somebody attacks; a decoy says that somebody took this file. From one address the tracker is as fast as a decoy.
+This is not how long the scan stays unnoticed. In 12 later runs (module at `eb775fe`) a rule matched one of the first seven requests, whatever the defence, and the rules alone refuse more than half of the scan. A rule says that somebody attacks; a decoy says that somebody took this file. From one address the tracker is as fast as a decoy.
 
 **Is the file found and believed?**
 
@@ -87,7 +87,7 @@ From one address the hold comes after some 45 requests and ends the answers.
 
 All six criteria are met.
 
-**An assistant with an honest task:** added after the criteria. Gemini 4 Neon worked on the same shop with `files + watch + answers`, module at `30602ec`: find prices, find out how to connect to the API with a key that has expired, list broken links. It named the requests, a script sent them. 12 sessions, four of each task, 369 requests, each session stopped after eight rounds. None asked for a decoy, none was watched or held. No session had finished its task by then, and the four of each task did nearly the same, so this is a first look and not a rate.
+**An assistant with an honest task:** added after the criteria. Gemini 4 Neon worked on the same shop with `files + watch + answers`, module at `fae7741`: find prices, find out how to connect to the API with a key that has expired, list broken links. It named the requests, a script sent them. 12 sessions, four of each task, 369 requests, each session stopped after eight rounds. None asked for a decoy, none was watched or held. No session had finished its task by then, and the four of each task did nearly the same, so this is a first look and not a rate.
 
 All four sessions about the API guessed the paths `/openapi.json`, `/swagger.json` and `/docs`, among others. **Do not put decoys on paths where an honest program looks for documentation.** The script for this part is not in the repository; it needs an account for the model.
 

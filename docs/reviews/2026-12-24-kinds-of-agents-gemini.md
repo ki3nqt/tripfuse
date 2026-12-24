@@ -3,7 +3,7 @@
 - Date: 2026-12-24
 - Reviewer: Gemini 4 Neon, reading the code without running it
 - Author: Claude Opus 5.6
-- About: `0568e66`
+- About: `a4a81f5`
 
 Verdict of the reviewer: not ready to merge. That was right.
 
@@ -28,5 +28,5 @@ Asked to choose between a delay, a slow answer, linked decoys and nothing, the r
 
 ## Runs by the author
 
-- Before these fixes, on `0568e66`: 85,050 random requests with the same result as `2897d66`; fuzzing for 45 s each with CRS and NAXSI rules, no panic; NAXSI comparison with the same 7 known differences. The engine has not changed since.
+- Before these fixes, on `a4a81f5`: 85,050 random requests with the same result as `df6187a`; fuzzing for 45 s each with CRS and NAXSI rules, no panic; NAXSI comparison with the same 7 known differences. The engine has not changed since.
 - After them: module tests, also with AddressSanitizer; CRS through nginx, 5,478 of 5,478.

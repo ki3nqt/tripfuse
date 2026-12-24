@@ -41,7 +41,7 @@ A deny list with 100,000 networks and an event for every request lowered GET wit
 
 The same laptop, both versions side by side on one core, median of five runs:
 
-| Requests per second | CRS, `2897d66` | CRS, now | | NAXSI rules, `2897d66` | NAXSI rules, now | |
+| Requests per second | CRS, `df6187a` | CRS, now | | NAXSI rules, `df6187a` | NAXSI rules, now | |
 |---|---|---|---|---|---|---|
 | GET | 4,138 | 6,106 | +48% | 32,215 | 33,410 | +4% |
 | GET, 6 parameters | 3,163 | 5,071 | +60% | 28,516 | 29,535 | +4% |
@@ -49,7 +49,7 @@ The same laptop, both versions side by side on one core, median of five runs:
 | POST form, 9.3 kB | 926 | 1,685 | +82% | 12,426 | 12,378 | 0% |
 | GET, SQL injection | 3,480 | 5,056 | +45% | 26,758 | 28,431 | +6% |
 
-"Now" is `7e49186`. The slowest texts the fuzzer found, 100 kB each, take 59 and 69 ms since `6a3870a`, before 343 and 304 ms. A later run found a slower one: 101 ms, before 408 ms. The time grows in proportion to the length.
+"Now" is `10b0433`. The slowest texts the fuzzer found, 100 kB each, take 59 and 69 ms since `c0ed320`, before 343 and 304 ms. A later run found a slower one: 101 ms, before 408 ms. The time grows in proportion to the length.
 
 `tripfuse_metrics` costs less than 1% with NAXSI rules, median of nine runs, and nothing that stands out from the noise with CRS (-0.7 to -3.7%, median of five on a busier machine). Timing every request instead of one in 16 took up to 11% with NAXSI rules.
 

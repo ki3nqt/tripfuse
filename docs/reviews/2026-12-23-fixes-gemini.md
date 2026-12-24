@@ -3,8 +3,8 @@
 - Date: 2026-12-23
 - Author of the changes: Claude Opus 5.6
 - Reviewer: Gemini (`gemini-4-neon-high`), by reading the code only
-- Code: `b6d94cd` against `67be8e3`
-- Second round: `0bc11ba` against `b6d94cd`, engine and module only
+- Code: `1f5c9a7` against `977e6f8`
+- Second round: `13f5ba9` against `1f5c9a7`, engine and module only
 - **Still needed:** the fixes for the second round were written by the author and have not been reviewed again
 
 The reviewer found a serious mistake in the changes themselves (finding 1). Everything below was checked by the author before it was changed.

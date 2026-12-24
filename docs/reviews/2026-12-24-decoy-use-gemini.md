@@ -3,7 +3,7 @@
 - Date: 2026-12-24
 - Reviewer: Gemini 4 Neon, reading the code without running it
 - Author: Claude Opus 5.6
-- About: `eb36fd5`, `0f283fb`, `ab47306`, and the design before them
+- About: `7e1c3fa`, `1aa9c59`, `b28a850`, and the design before them
 
 ## Design
 
@@ -27,7 +27,7 @@
 
 ## Runs by the author
 
-- The module at `6dbf19f` and at `203b644` on 2,406 random configurations with 25 requests each, without the new field `deliberate` and the new metric: 222 differ. In the 126 of them with another answer, the first such request was refused with 403 before: held clients now get to the decoy file. In the rest only the log or the counters differ; those looked at give the reason `decoy` instead of `held`.
+- The module at `bdc25bb` and at `eb775fe` on 2,406 random configurations with 25 requests each, without the new field `deliberate` and the new metric: 222 differ. In the 126 of them with another answer, the first such request was refused with 403 before: held clients now get to the decoy file. In the rest only the log or the counters differ; those looked at give the reason `decoy` instead of `held`.
 - Requests per second with the CRS, before and after: between 2.9% less and 4.2% more, which is noise on this machine.
 - Module tests, also with AddressSanitizer; CRS through nginx, 5,478 of 5,478.
 

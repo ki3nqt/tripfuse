@@ -3,7 +3,7 @@
 - Date: 2026-12-24
 - Reviewer: Gemini 4 Neon, reading the code without running it
 - Author: Claude Opus 5.6
-- About: `c1a36ab`, and a written design for metrics before the code of `e7a9013` was known to the reviewer
+- About: `418a48b`, and a written design for metrics before the code of `54c278b` was known to the reviewer
 
 ## The fixes
 
@@ -34,5 +34,5 @@ Nothing found in reading the body twice, in contexts left behind for the clean-u
 ## Runs by the author
 
 - Module tests, also with AddressSanitizer; CRS through nginx, 5,478 of 5,478; unit tests.
-- 64,667 random requests with the same result as `2897d66`.
+- 64,667 random requests with the same result as `df6187a`.
 - 1,200 requests with four workers and a reload in between: none lost.

@@ -2,7 +2,7 @@
 
 - Date: 2026-12-23
 - Reviewer: Claude Opus 5.6, in a session separate from the author's
-- Code: commit `ffdc997`, `nginx/ngx_http_tripfuse_module.c`
+- Code: commit `f136e54`, `nginx/ngx_http_tripfuse_module.c`
 - **Still needed:** the fixes were written by the reviewer, so somebody else has to review them
 
 The question was whether nginx configuration around the module can undo what the module decides. Two of the findings follow the advisories that [ModSecurity-nginx](https://github.com/owasp-modsecurity/ModSecurity-nginx/security/advisories) published in December 2026. Every finding was reproduced in nginx 1.30.9.

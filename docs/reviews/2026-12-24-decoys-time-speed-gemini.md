@@ -3,7 +3,7 @@
 - Date: 2026-12-24
 - Reviewer: Gemini 4 Neon, reading the code without running it, three rounds
 - Author: Claude Opus 5.6
-- About: `8933327` to `92ad6e7`
+- About: `948d29c` to `6b12c28`
 
 ## Round 1, decoy files
 
@@ -42,10 +42,10 @@ No rule was found that is skipped although it could match.
 
 ## Runs by the author
 
-- 111,532 random requests at paranoia level 4 with extra rules (`multiMatch`, exclusions, negation, chains, `TX`): same rules, variables and data as `2897d66`.
+- 111,532 random requests at paranoia level 4 with extra rules (`multiMatch`, exclusions, negation, chains, `TX`): same rules, variables and data as `df6187a`.
 - Multipart parser, 6 million random bodies: same result as before the change.
 - Detector: 160 s of random text and every keyword of several words, same as the original.
 - Transformations that are skipped: every byte, every pair of bytes, and random texts of bytes said not to matter.
 - CRS through nginx: 5,478 of 5,478. NAXSI comparison: the same 7 known differences.
-- Fuzzing for 3 minutes with CRS and 45 s with NAXSI rules: no panic. The two slowest inputs led to `6a3870a`.
+- Fuzzing for 3 minutes with CRS and 45 s with NAXSI rules: no panic. The two slowest inputs led to `c0ed320`.
 - Module tests, also with AddressSanitizer.

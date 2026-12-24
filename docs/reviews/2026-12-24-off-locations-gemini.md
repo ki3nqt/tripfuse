@@ -3,7 +3,7 @@
 - Date: 2026-12-24
 - Reviewer: Gemini 4 Neon, reading the code without running it
 - Author: Claude Opus 5.6
-- About: `72014ed`
+- About: `828d5f7`
 
 | # | Severity given | Finding | State |
 |---|---|---|---|
