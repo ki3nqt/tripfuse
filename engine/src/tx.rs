@@ -2,7 +2,7 @@
 
 use crate::body;
 use crate::budget::Budget;
-use crate::decoys::{Decoys, Used};
+use crate::decoys::{place, Decoys, Used};
 use crate::seclang::*;
 use crate::transform::{self, find, T};
 use std::collections::HashMap;
@@ -24,7 +24,7 @@ struct Text {
     /// Its rule bits in Tx::bits are known.
     scanned: bool,
     /// Searched for planted values.
-    searched: bool,
+    searched: u8, // places where planted values were looked for in it
     may_change: transform::Steps,
 }
 
@@ -192,6 +192,18 @@ fn in_net(ip: IpAddr, (net, bits): &(IpAddr, u8)) -> bool {
     }
 }
 
+/// For planted values, see `decoys::place`.
+fn place_of(var: Var, key: &[u8], val: &[u8]) -> u8 {
+    match var {
+        Var::ReqHeaders => place::of_header(key, val),
+        Var::ReqHeadersNames => place::HEADER,
+        Var::Cookies | Var::CookiesNames => place::COOKIE,
+        Var::ArgsPost | Var::ArgsPostNames | Var::Body | Var::Files | Var::FilesNames | Var::PartHeaders
+        | Var::MultipartFilename | Var::MultipartName | Var::Xml => place::BODY,
+        _ => place::URL,
+    }
+}
+
 impl Tx {
     pub fn new(rules: Rc<RuleSet>, mode: Option<Mode>) -> Tx {
         let c = &rules.cfg;
@@ -209,8 +221,13 @@ impl Tx {
         let text = self.intern(val);
         if let Some(d) = self.decoys.as_ref().filter(|_| !self.complete) {
             // The text may be known already as what a rule decoded.
-            if !std::mem::replace(&mut self.texts[text as usize].searched, true) {
-                d.look(val, &mut self.used);
+            // Once for each place: what a link can put into the URL says less
+            // than the same value in the body.
+            let place = place_of(var, key, val);
+            let searched = &mut self.texts[text as usize].searched;
+            if *searched & place == 0 {
+                *searched |= place;
+                d.look(val, place, &mut self.used);
             }
         }
         self.vals.push(Val { key: key.into(), text });
@@ -224,7 +241,7 @@ impl Tx {
         let i = self.texts.len() as u32;
         self.index.insert(bytes.clone(), i);
         let may_change = transform::may_change(&bytes);
-        self.texts.push(Text { bytes, scanned: false, searched: false, may_change });
+        self.texts.push(Text { bytes, scanned: false, searched: 0, may_change });
         self.bits.resize(self.texts.len() * self.rules.words(), 0);
         self.done.resize(self.texts.len() * self.rules.chains.len(), 0);
         self.steps.push([0; transform::COUNT]);
@@ -301,6 +318,26 @@ impl Tx {
             let host = o.windows(3).position(|w| w == b"://").map(|n| &o[n + 3..]);
             host.is_none() || !host.zip(header(b"host")).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
         })
+    }
+
+    /// How sure it is that the sender knows the planted value that it sent.
+    /// 0: a link can have put it there. 1: hardly by accident, but a page can
+    /// have passed on what a link gave it, so this is no reason to refuse
+    /// anything. 2: only somebody who set the header on purpose.
+    pub fn evidence(&self) -> u8 {
+        let browser = || self.vars[Var::ReqHeaders as usize].iter().map(|v| &self.vals[*v as usize]).any(|v| {
+            v.key.eq_ignore_ascii_case(b"sec-fetch-site") || (v.key.eq_ignore_ascii_case(b"user-agent")
+                && self.texts[v.text as usize].bytes.windows(8).any(|w| w == b"Mozilla/"))
+        });
+        if self.from_elsewhere() {
+            0
+        } else if self.used.deliberate {
+            2
+        } else {
+            // A browser sends Basic credentials from a link, and again with
+            // every request that follows.
+            (self.used.places & (place::BODY | place::HEADER) != 0 || (self.used.places & place::BASIC != 0 && !browser())) as u8
+        }
     }
 
     pub fn connection(&mut self, remote: &[u8], remote_port: u16, server_port: u16, unique_id: &[u8]) {

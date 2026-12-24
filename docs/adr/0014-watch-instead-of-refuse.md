@@ -25,7 +25,7 @@ Two measurements against the module as it was:
 
 - `tripfuse_decoy_use refuse | watch`. The default stays `refuse`, in line with [ADR 8](0008-fail-closed.md): it has to be safe where nobody reads the events. The reviewer recommended `watch`; the owner decided for `refuse`. See [below](#which-one-to-use).
 - `$tripfuse_decoy_key` for the fourth option, which needs nothing else in the module.
-- Only a value in a header that no link can set gets a client watched, the same rule as for holds.
+- Holds need a value in one of three headers that no link can set. Watching first needed the same. Since the change after `5717d5c` it needs less, because planted passwords are mostly tried at a login form and watching harms nobody: a value in the body, in any other header, or in Basic credentials if nothing in the request looks like a browser. Not enough are the URL, headers that repeat it (`Host` is one: a link can choose the subdomain), cookies, and requests that another site has sent. What remains is a page that takes text from a link and sends it on in a body: it gets its visitor watched, and nobody refused.
 - With `watch`, a request with a planted value counts for the tracker like any other. Otherwise the value would buy the right to probe.
 - A held client can read decoy files.
 

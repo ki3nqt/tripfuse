@@ -935,7 +935,7 @@ class DecoyFiles(Base):
         (self.dir / "secret").write_text("s" * 40 + "\n")
         (self.dir / "env").write_text("DB_PASSWORD={{DB_PASSWORD:24}}\nAPI_KEY={{API_KEY:40}}\n")
         (self.dir / "yml").write_text("key: {{OTHER:32:hex}}\n")
-        self.start(http=self.HTTP.format(dir=self.dir), location=where, rules=rules, **more)
+        return self.start(http=self.HTTP.format(dir=self.dir), location=where, rules=rules, **more)
 
     def as_client(self, ip, path="/", *args):
         return self.curl(path, "-H", f"X-Real-IP: {ip}", *args)
@@ -1054,6 +1054,84 @@ class DecoyFiles(Base):
         n = len(self.events())
         self.as_client("192.0.2.9")
         self.assertEqual(len(self.events()), n)
+
+    def use(self, ip, path, *args):
+        """Sends a request and a harmless one after it. Returns the event of the first and whether the second was watched."""
+        status = self.as_client(ip, path, *args)
+        self.as_client(ip, "/after")
+        events = [e for e in self.events() if e["client"] == ip]
+        self.assertEqual((events[0]["reason"], events[0]["status"]), ("decoy_credential", int(status)))
+        return events[0], len(events) > 1 and events[1].get("watched", False)
+
+    def test_whoever_tries_a_planted_password_is_watched(self):
+        self.begin(where=self.WATCH)
+        env = self.fetch()
+        v, other = env["DB_PASSWORD"], env["API_KEY"]
+        basic = base64.b64encode(f"admin:{v}".encode()).decode()
+        form, json_type = f"user=admin&password={v}", ("-H", "Content-Type: application/json")
+        browser = ("-A", "Mozilla/5.0 (X11; Linux x86_64)")
+        here = f"http://127.0.0.1:{self.port}"
+        for n, (args, places, watched) in enumerate([
+            (("/login", "-d", form), ["body"], True),
+            (("/login", *browser, "-H", f"Origin: {here}", "-H", "Sec-Fetch-Site: same-origin", "-e", here + "/login", "-d", form), ["body"], True),
+            (("/login", *json_type, "-d", '{"password":"%s"}' % v), ["body"], True),
+            (("/login", *json_type, "-d", '{"password":"\\u%04x%s"}' % (ord(v[0]), v[1:])), ["body"], True),
+            (("/login", "-F", f"password={v}"), ["body"], True),
+            (("/", "-H", f"X-Shop-Token: v1/{v}"), ["header"], True),
+            (("/", "-H", f"Authorization: Basic {basic}"), ["basic"], True),
+            # Known from the URL already, and then again where it counts.
+            (("/login?k=" + v, "-d", form), ["url", "body"], True),
+            (("/login?k=" + other, "-d", form), ["url", "body"], True),
+            (("/login", "-H", f"Cookie: c={v}", "-d", form), ["cookie", "body"], True),
+            # A link, or a page of somebody else, can do all of this to an innocent visitor.
+            (("/?k=" + v,), ["url"], False),
+            (("/" + v,), ["url"], False),
+            (("/", "-e", f"{here}/?k={v}"), ["url"], False),
+            (("/", "-H", f"X-Original-Args: k={v}"), ["url"], False),
+            (("/", "-H", f"Host: {v}.evil.test"), ["url"], False),
+            (("/", "-H", f"HX-Current-URL: {here}/?k={v}"), ["url"], False),
+            (("/", "-H", f"Cookie: c={v}"), ["cookie"], False),
+            (("/", "-H", f"Cookie: c=%{ord(v[0]):02x}{v[1:]}"), ["cookie"], False),
+            (("/", *browser, "-H", f"Authorization: Basic {basic}"), ["basic"], False),
+            (("/", "-H", "Sec-Fetch-Site: none", "-H", f"Authorization: Basic\t{basic}"), ["basic"], False),
+            (("/login", "-H", "Sec-Fetch-Site: cross-site", "-d", form), ["body"], False),
+            (("/login", "-H", "Origin: https://evil.test", "-d", form), ["body"], False),
+            (("/login", "-H", "Origin: null", "-d", form), ["body"], False),
+            (("/login", "-e", "http://evil.test/", "-d", form), ["body"], False),
+            (("/login", "-e", f"{here}@evil.test/", "-d", form), ["body"], False),
+        ]):
+            with self.subTest(args):
+                event, after = self.use(f"192.0.2.{n + 10}", *args)
+                self.assertEqual((event["places"], event.get("watched", False), after, event["deliberate"]), (places, watched, watched, False))
+
+    def test_a_planted_password_is_no_reason_to_hold(self):
+        self.begin()
+        v = self.fetch()["DB_PASSWORD"]
+        for n, args in enumerate([("-d", f"password={v}"), ("-H", f"X-Shop-Token: {v}"), ("-u", f"admin:{v}")]):
+            ip = f"192.0.2.{n + 10}"
+            self.assertEqual([self.as_client(ip, "/login", *args), self.as_client(ip)], ["403", "200"], args)
+
+    def test_event_says_how_many_downloads_the_list_of_readers_leaves_out(self):
+        self.begin()
+        for n in range(20):
+            key = self.fetch(f"198.51.100.{n}")["API_KEY"]
+        self.fetch("198.51.100.1", "/old/config.yml")
+        self.as_client("192.0.2.9", "/", "-H", f"X-Api-Key: {key}")
+        self.assertEqual((self.events()[-1]["downloads"], len(self.events()[-1]["fetched_by"])), (20, 8))
+
+    def test_warning_when_nobody_would_look_into_a_login_form(self):
+        for value, warned in ("Off", True), ("On", False):
+            out = self.begin(rules=BASE.replace("SecRequestBodyAccess On", "SecRequestBodyAccess " + value), check=False)
+            self.assertEqual((out.returncode, out.stderr.count('without "SecRequestBodyAccess On"')), (0, int(warned)))
+
+    def test_location_that_refuses_after_one_that_watches(self):
+        rules = "tripfuse_rules_file rules.conf;"
+        self.begin(server=f"location /a {{ {self.WATCH} try_files /none /b; }} location /b {{ {self.WHERE} proxy_pass http://127.0.0.1:{self.backend.server_port}; }}"
+                          f"location /c {{ {self.WATCH} try_files /none /d; }} location /d {{ tripfuse on; {rules} tripfuse_decoy_use watch; proxy_pass http://127.0.0.1:{self.backend.server_port}; }}")
+        key = self.fetch()["API_KEY"]
+        self.assertEqual([self.as_client("192.0.2.9", "/a", "-H", f"X-Api-Key: {key}"), self.as_client("192.0.2.9")], ["403", "403"])
+        self.assertEqual(self.as_client("192.0.2.8", "/c", "-H", f"X-Api-Key: {key}"), "200")
+        self.assertEqual((self.events()[-1]["downloads"], self.events()[-1]["watched"]), (1, True))
 
     def test_somebody_elses_page_does_not_get_a_visitor_watched(self):
         self.begin(where=self.WATCH.replace("zone=t", "zone=t paths=5 errors=5"))

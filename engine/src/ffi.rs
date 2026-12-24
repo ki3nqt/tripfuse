@@ -6,7 +6,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 use crate::agent::{Agent, Registry, Request};
-use crate::decoys::Decoys;
+use crate::decoys::{place, Decoys};
 use crate::lists::List;
 use crate::seclang::{Mode, Parser, RuleSet, SEVERITIES};
 use crate::tx::{Action, Tx, Verdict};
@@ -165,6 +165,11 @@ pub unsafe extern "C" fn tf_rules_body_limit(r: *const Rules, partial: *mut c_in
     let Some(s) = loaded(r) else { return 0 };
     put(partial, s.cfg.body_partial as c_int);
     s.cfg.body_limit
+}
+/// Do the rules ask for the bodies of requests to be read?
+#[no_mangle]
+pub unsafe extern "C" fn tf_rules_body_access(r: *const Rules) -> c_int {
+    loaded(r).is_some_and(|s| s.cfg.body_access) as c_int
 }
 #[no_mangle]
 pub unsafe extern "C" fn tf_rules_response_limit(r: *const Rules, reject: *mut c_int) -> usize {
@@ -459,6 +464,7 @@ pub struct Event {
     deliberate: c_int, // of a planted value
     fetched_by: *const Fetch,
     fetched_n: usize,
+    downloads: i64, // of the files that hold the planted values, -1 unknown
 }
 
 fn json(out: &mut String, name: &str, value: &[u8], max: usize) {
@@ -502,6 +508,8 @@ fn event(e: &Event, tx: Option<&Tx>, hits: usize) -> String {
     if let Some(tx) = tx {
         if !tx.used.names.is_empty() {
             let _ = write!(o, "\"planted\":[\"{}\"],\"deliberate\":{},", tx.used.names.join("\",\""), e.deliberate != 0);
+            let places: Vec<&str> = place::NAMES.iter().enumerate().filter(|(i, _)| tx.used.places & 1 << i != 0).map(|(_, n)| *n).collect();
+            let _ = write!(o, "\"places\":[\"{}\"],", places.join("\",\""));
         }
         // Known from before an internal redirect, perhaps, and not seen again.
         if !tx.used.names.is_empty() || e.fetched_n > 0 {
@@ -517,6 +525,9 @@ fn event(e: &Event, tx: Option<&Tx>, hits: usize) -> String {
                 o.pop();
             }
             o.push_str("],");
+            if e.downloads >= 0 {
+                let _ = write!(o, "\"downloads\":{},", e.downloads);
+            }
         }
         let score = tx.get_tx("blocking_inbound_anomaly_score").and_then(|s| std::str::from_utf8(s).ok()?.parse::<i64>().ok());
         if let Some(score) = score {
@@ -642,13 +653,13 @@ pub unsafe extern "C" fn tf_tx_watch(t: *mut CTx, d: *const Rc<Decoys>) -> c_int
     })
 }
 /// How many decoy files the planted values seen so far come from, at most
-/// `max`; `files` gets their ids. `deliberate` is 1 if no page of somebody else
-/// can have made a browser send them.
+/// `max`; `files` gets their ids. `evidence` that the sender knows them: 0 if a
+/// link can have put them there, 1 enough to watch, 2 enough to hold.
 #[no_mangle]
-pub unsafe extern "C" fn tf_tx_planted(t: *mut CTx, files: *mut u64, max: usize, deliberate: *mut c_int) -> c_int {
+pub unsafe extern "C" fn tf_tx_planted(t: *mut CTx, files: *mut u64, max: usize, evidence: *mut c_int) -> c_int {
     with(t, |t| {
         let used = &t.tx.used;
-        put(deliberate, (used.deliberate && !t.tx.from_elsewhere()) as c_int);
+        put(evidence, t.tx.evidence() as c_int);
         let n = used.files.len().min(max);
         if !files.is_null() {
             std::ptr::copy_nonoverlapping(used.files.as_ptr(), files, n);

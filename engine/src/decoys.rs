@@ -46,11 +46,41 @@ pub struct Decoys {
     search: Option<AhoCorasick>,
 }
 
+/// Where in a request a planted value was. One bit each.
+pub mod place {
+    /// Also a header that repeats a URL.
+    pub const URL: u8 = 1;
+    pub const COOKIE: u8 = 2;
+    /// Basic credentials, which a link can carry: https://user:password@host/
+    pub const BASIC: u8 = 4;
+    pub const BODY: u8 = 8;
+    pub const HEADER: u8 = 16;
+    pub const NAMES: [&str; 5] = ["url", "cookie", "basic", "body", "header"];
+
+    pub fn of_header(name: &[u8], value: &[u8]) -> u8 {
+        let is = |n: &str| name.eq_ignore_ascii_case(n.as_bytes());
+        let starts = |n: &str| name.len() >= n.len() && name[..n.len()].eq_ignore_ascii_case(n.as_bytes());
+        if is("cookie") {
+            COOKIE
+        } else if is("authorization") {
+            let end = value.iter().position(|b| b.is_ascii_whitespace()).unwrap_or(value.len());
+            if value[..end].eq_ignore_ascii_case(b"basic") { BASIC } else { HEADER }
+        } else if is("host") || is("referer") || is("forwarded") || starts("x-original") || starts("x-forwarded") || starts("x-rewrite")
+            || value.starts_with(b"/") || value.windows(3).any(|w| w == b"://")
+        {
+            URL
+        } else {
+            HEADER
+        }
+    }
+}
+
 /// What a request revealed about its sender.
 #[derive(Default)]
 pub struct Used {
     pub names: Vec<String>,
     pub files: Vec<u64>,
+    pub places: u8,
     /// Sent where a link or form on somebody else's page cannot put it.
     pub deliberate: bool,
     /// Name of the first value sent in such a place.
@@ -180,11 +210,12 @@ impl Decoys {
     }
 
     /// Notes planted values in `text`; says whether there were any.
-    pub fn look(&self, text: &[u8], used: &mut Used) -> bool {
+    pub fn look(&self, text: &[u8], place: u8, used: &mut Used) -> bool {
         let Some(search) = self.search.as_ref().filter(|_| text.len() >= MIN_LENGTH) else { return false };
         let mut any = false;
         for m in search.find_iter(text).take(MAX_REPORTED) {
             any = true;
+            used.places |= place;
             let v = &self.values[m.pattern().as_usize()];
             if used.names.len() < MAX_REPORTED && !used.names.contains(&v.name) {
                 used.names.push(v.name.clone());
@@ -213,15 +244,15 @@ impl Decoys {
                     coded = shorter;
                 }
                 if let Ok(plain) = LENIENT.decode(coded) {
-                    self.look(&plain, used);
+                    self.look(&plain, place::BASIC, used);
                 }
             }
         }
         if name.eq_ignore_ascii_case(b"cookie") && value.contains(&b'%') {
             // Some applications decode cookies, rules see them as they came.
-            self.look(&transform::path_decode(value), used);
+            self.look(&transform::path_decode(value), place::COOKIE, used);
         }
-        if deliberate && self.look(value, used) {
+        if deliberate && self.look(value, place::HEADER, used) {
             used.deliberate = true;
             if let Some(m) = self.search.as_ref().and_then(|s| s.find(value)).filter(|_| used.chosen.is_empty()) {
                 used.chosen = self.values[m.pattern().as_usize()].name.clone();
@@ -281,12 +312,12 @@ mod tests {
         let old = decoys(SECRET, &[("/a", "{{K:20}}")]);
         let d = decoys(&format!("{}\n{SECRET}", SECRET.replace('0', "x")), &[("/a", "{{K:20}} {{ONLY_A:20}}"), ("/b", "{{K:20}}")]);
         let mut used = Used::default();
-        assert!(d.look(text(&d, 1).as_bytes(), &mut used));
+        assert!(d.look(text(&d, 1).as_bytes(), place::BODY, &mut used));
         assert_eq!((used.names, used.files), (vec!["K".to_string()], vec![d.files[0].id, d.files[1].id]));
         let mut used = Used::default();
-        assert!(d.look(text(&old, 0).as_bytes(), &mut used));
+        assert!(d.look(text(&old, 0).as_bytes(), place::BODY, &mut used));
         assert!(used.files.contains(&old.files[0].id) && !used.files.contains(&d.files[0].id));
-        assert!(!d.look(b"nothing of the kind in here", &mut used));
+        assert!(!d.look(b"nothing of the kind in here", place::BODY, &mut used));
     }
 
     #[test]
@@ -307,6 +338,18 @@ mod tests {
             let mut used = Used::default();
             d.look_header(name.as_bytes(), value.as_bytes(), &mut used);
             assert_eq!((!used.names.is_empty(), used.deliberate), (found, deliberate), "{name}: {value}");
+        }
+    }
+
+    #[test]
+    fn headers_that_repeat_a_url_say_as_little_as_a_url() {
+        for (name, value, want) in [
+            ("X-Shop-Token", "abc", place::HEADER), ("User-Agent", "abc", place::HEADER), ("Authorization", "Token abc", place::HEADER),
+            ("AUTHORIZATION", "basic abc", place::BASIC), ("Cookie", "a=/b", place::COOKIE), ("Referer", "abc", place::URL),
+            ("X-Original-Args", "k=abc", place::URL), ("x-forwarded-query", "abc", place::URL), ("X-Page", "/a?k=abc", place::URL),
+            ("HOST", "abc.example", place::URL), ("Forwarded", "host=abc", place::URL), ("X-Shop-Token", "v1/abc", place::HEADER), ("X-Api-Key", "v1/abc", place::HEADER),
+        ] {
+            assert_eq!(place::of_header(name.as_bytes(), value.as_bytes()), want, "{name}: {value}");
         }
     }
 }

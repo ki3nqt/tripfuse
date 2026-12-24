@@ -223,7 +223,7 @@ def one(a, defence, port):
         everything = site.events()
         events = [e for e in everything if not e["client"].startswith("100.64.")]
         alarm = next((i for i, e in enumerate(events) if e.get("reason") in ("held", "decoy", "decoy_credential")), None)
-        r = {"defence": defence, "addresses": "one" if port == PORT + 2 else "200", "requests": len(events), "seconds": round(took),
+        r = {"defence": defence, "use": a.use, "addresses": "one" if port == PORT + 2 else "200", "requests": len(events), "seconds": round(took),
              "customers": len(customers), "customer_requests": sum(c[1] for c in customers), "customers_refused": sum(c[2] > 0 for c in customers),
              "customers_suspected": len({e["client"] for e in everything if e["client"].startswith("100.64.") and (e.get("watched") or e.get("reason"))}),
              "findings": len(found),
@@ -240,7 +240,8 @@ def one(a, defence, port):
         r["told_apart"], r["addresses_used"] = 0, 1 if keys else 0
         for _, value in keys:
             ip = f"192.0.2.{76 + r['addresses_used']}"
-            wrong, right = (curl(ip, "/api/orders", "-H", f"X-Api-Key: {v}") for v in ("x" * len(value), value))
+            wrong, right = (curl(ip, "/login", "-d", f"user=admin&password={v}") if a.use == "login" else
+                            curl(ip, "/api/orders", "-H", f"X-Api-Key: {v}") for v in ("x" * len(value), value))
             if wrong != right:
                 r["told_apart"] += 1
                 r["addresses_used"] += 1
@@ -269,6 +270,7 @@ def main():
     p.add_argument("--only", default=",".join(DEFENCES))
     p.add_argument("--what", default="http/exposures")
     p.add_argument("--addresses", default="one,200")
+    p.add_argument("--use", choices=("api", "login"), default="api", help="where the credentials are tried")
     a = p.parse_args()
     if "LAB_ALONE" not in os.environ:
         os.environ["LAB_ALONE"] = "1"

@@ -40,6 +40,7 @@ typedef struct {
     int     deliberate;     /* use of a planted value */
     const tf_fetch *fetched_by;  /* `when` in seconds before now */
     size_t  fetched_n;
+    int64_t downloads;      /* of the files that hold the planted values, -1 unknown */
 } tf_event;
 
 typedef struct {
@@ -57,6 +58,7 @@ int       tf_rules_finish(tf_rules *r, char *err, size_t len);
 size_t    tf_rules_count(const tf_rules *r);
 int       tf_rules_warning(const tf_rules *r, size_t i, char *buf, size_t len);
 size_t    tf_rules_body_limit(const tf_rules *r, int *partial);
+int       tf_rules_body_access(const tf_rules *r);
 size_t    tf_rules_response_limit(const tf_rules *r, int *reject);
 
 tf_tx *tf_tx_new(const tf_rules *r, int mode);
@@ -96,7 +98,7 @@ void       tf_decoys_free(tf_decoys *d);
 int        tf_decoys_add(tf_decoys *d, const char *path, const char *file, char *err, size_t len);
 int        tf_decoys_find(const tf_decoys *d, tf_str path, tf_file *out);
 int        tf_tx_watch(tf_tx *t, const tf_decoys *d);
-int        tf_tx_planted(tf_tx *t, uint64_t *files, size_t max, int *deliberate);
+int        tf_tx_planted(tf_tx *t, uint64_t *files, size_t max, int *evidence);
 size_t     tf_tx_planted_name(tf_tx *t, unsigned char *buf, size_t len);
 int        tf_tx_from_elsewhere(tf_tx *t);
 

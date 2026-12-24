@@ -1,5 +1,13 @@
 # Upgrading
 
+## After the watching of login forms of 2026-12-24
+
+- **Restart nginx, do not only reload it.** The tracker zone has a new layout, and a reload keeps the old memory.
+- With `tripfuse_decoy_use watch`, more uses of a planted value get the sender watched: in the body, in any header that does not repeat a URL, and in Basic credentials that do not come from a browser. Holds and refusals are as before, with one exception: a location with `refuse` now also refuses a planted value if an internal redirect from a location with `watch` leads to it.
+- Events with `planted` also have `places`, and `downloads` if there is a tracker.
+- nginx warns at the start if there are decoy files and the rules do not have `SecRequestBodyAccess On`.
+- If you call the C interface yourself: `tf_event` has one more number, `tf_tx_planted` returns three levels of evidence instead of two, and `tf_rules_body_access` is new.
+
 ## After the watching of clients of 2026-12-24
 
 - **Restart nginx, do not only reload it.** The tracker zone has a new layout, and a reload keeps the old memory.

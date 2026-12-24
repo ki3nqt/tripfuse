@@ -24,6 +24,7 @@
 #define FETCHES      128    /* remembered downloads of decoy files, */
 #define FETCHES_FILE 16     /* of one file, */
 #define FETCHES_SENT 8      /* and in one event */
+#define FILES        64     /* files whose downloads are counted */
 
 /* Why a request was refused, or would have been. */
 enum { NO_REASON, REASON_RULE, REASON_HELD, REASON_DECOY, REASON_DENIED, REASON_PQC, REASON_SIZE, REASON_ERROR,
@@ -66,6 +67,7 @@ typedef struct {
 
 typedef struct {
     ngx_shm_zone_t  *metrics;             /* NULL: nothing is counted */
+    ngx_flag_t       body_warned;
 } main_conf_t;
 
 typedef struct {
@@ -120,6 +122,11 @@ typedef struct {
     ngx_uint_t         evicted[2];         /* others, and clients that were held */
     ngx_uint_t         holds[2];           /* real ones, and in detection mode */
     tf_fetch           fetches[FETCHES];   /* free if `file` is 0 */
+    struct {
+        uint64_t       file;
+        uint64_t       downloads;
+        time_t         when;
+    }                  files[FILES];       /* the same */
 } tracker_sh_t;
 
 /* What is known about a request, by how long it holds. Put a new member where
@@ -176,6 +183,7 @@ typedef struct {
     ngx_str_t     redirect;      /* Location of a refusal, until it is sent */
     tf_fetch     *fetched_by;
     ngx_uint_t    fetched_n;
+    int64_t       downloads;     /* of the same files, -1 if not known */
     ngx_str_t     decoy_key;     /* name of the planted value that the sender chose to use */
     unsigned      blocked:1;
     unsigned      answered:1;    /* with a decoy file */
@@ -644,16 +652,32 @@ fetch_add(ngx_http_request_t *r, tracker_conf_t *t, uint64_t file)
 {
     u_char            addr[16];
     tf_fetch         *f, *oldest = NULL, *own = NULL;
-    ngx_uint_t        i, n = 0;
+    ngx_uint_t        i, k, n = 0;
+    tracker_sh_t     *sh;
     ngx_slab_pool_t  *pool;
 
     if (t == NULL || t->zone == NULL || !full_addr(r, addr)) {
         return;
     }
-    f = ((tracker_sh_t *) t->zone->data)->fetches;
+    sh = t->zone->data;
+    f = sh->fetches;
     pool = (ngx_slab_pool_t *) t->zone->shm.addr;
 
     ngx_shmtx_lock(&pool->mutex);
+    /* A new file takes the place of the one that nobody asked for the longest:
+     * its id has changed with the secret, perhaps. A free one has the time 0. */
+    for (i = 0, k = 0; i < FILES && sh->files[i].file != file; i++) {
+        if (sh->files[i].when < sh->files[k].when) {
+            k = i;
+        }
+    }
+    if (i == FILES) {
+        i = k;
+        sh->files[i].file = file;
+        sh->files[i].downloads = 0;
+    }
+    sh->files[i].downloads++;
+    sh->files[i].when = ngx_time();
     for (i = 0; i < FETCHES; i++) {
         if (f[i].file == file) {
             if (ngx_memcmp(f[i].addr, addr, 16) == 0) {
@@ -684,6 +708,7 @@ fetch_find(ngx_http_request_t *r, tracker_conf_t *t, ctx_t *ctx, uint64_t *files
 {
     tf_fetch         *f, *next, *found;
     ngx_uint_t        i, k, m = 0;
+    tracker_sh_t     *sh;
     ngx_slab_pool_t  *pool;
 
     if (t == NULL || t->zone == NULL) {
@@ -693,10 +718,18 @@ fetch_find(ngx_http_request_t *r, tracker_conf_t *t, ctx_t *ctx, uint64_t *files
     if (found == NULL) {
         return;
     }
-    f = ((tracker_sh_t *) t->zone->data)->fetches;
+    ctx->downloads = -1;
+    sh = t->zone->data;
+    f = sh->fetches;
     pool = (ngx_slab_pool_t *) t->zone->shm.addr;
 
     ngx_shmtx_lock(&pool->mutex);
+    for (i = 0; i < FILES && sh->files[i].file != 0; i++) {
+        for (k = 0; k < n && files[k] != sh->files[i].file; k++) { /* void */ }
+        if (k < n) {
+            ctx->downloads = ngx_max(ctx->downloads, 0) + (int64_t) sh->files[i].downloads;
+        }
+    }
     for (i = 0; i < FETCHES; i++) {
         next = &f[i];
         for (k = 0; k < n && files[k] != next->file; k++) { /* void */ }
@@ -1294,23 +1327,52 @@ start(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
 }
 
 
+static ngx_uint_t foreign_referer(ngx_http_request_t *r);
+
+static ngx_int_t
+refuse_planted(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx, ngx_uint_t hold)
+{
+    if (hold && !ctx->pass.trusted) {
+        tracker_hold(r, conf, "credential from a decoy file used");
+    }
+    if (conf->mode != MODE_ON) {
+        return NGX_DECLINED;
+    }
+    ctx->blocked = 1;
+    return NGX_HTTP_FORBIDDEN;
+}
+
+
 /* A planted value came back: this client has read a decoy file, or somebody made
  * it send the value. In the second case it must not be held. */
 static ngx_int_t
 check_planted(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
 {
-    int       n, deliberate = 0;
+    int       n, evidence = 0, deliberate;
     u_char    name[64];
     uint64_t  files[8];
 
-    n = (conf->planted && !ctx->pass.credential) ? tf_tx_planted(ctx->pass.tx, files, 8, &deliberate) : 0;
+    n = conf->planted ? tf_tx_planted(ctx->pass.tx, files, 8, &evidence) : 0;
     if (n <= 0) {
         return NGX_DECLINED;
+    }
+    if (evidence == 1 && foreign_referer(r)) {
+        evidence = 0;
+    }
+    deliberate = (evidence == 2);
+    if (conf->decoy_use == USE_WATCH && evidence && !ctx->pass.trusted) {
+        /* Also for one that is known from the URL, and came again in the body. */
+        tracker_watch(r, conf, ctx);
+    }
+    fetch_find(r, conf->tracker, ctx, files, n);
+    if (ctx->pass.credential) {
+        /* Reported before, but a location that only watches may have led to
+         * this one, which refuses. */
+        return conf->decoy_use == USE_WATCH ? NGX_DECLINED : refuse_planted(r, conf, ctx, deliberate);
     }
     ctx->pass.credential = 1;
     ctx->lured = !deliberate;
     ctx->reason = REASON_CREDENTIAL;
-    fetch_find(r, conf->tracker, ctx, files, n);
     set_number(ctx->pass.tx, "decoy_credential", 1);
     ngx_log_error(NGX_LOG_WARN, r->connection->log, 0, "tripfuse: credential from a decoy file used%s",
                   deliberate ? "" : ", perhaps by way of a link");
@@ -1326,19 +1388,9 @@ check_planted(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
     if (conf->decoy_use == USE_WATCH) {
         /* The value works nowhere, so the application refuses it in its own
          * words. A page of ours would tell which of two credentials is planted. */
-        if (deliberate && !ctx->pass.trusted) {
-            tracker_watch(r, conf, ctx);
-        }
         return NGX_DECLINED;
     }
-    if (deliberate && !ctx->pass.trusted) {
-        tracker_hold(r, conf, "credential from a decoy file used");
-    }
-    if (conf->mode != MODE_ON) {
-        return NGX_DECLINED;
-    }
-    ctx->blocked = 1;
-    return NGX_HTTP_FORBIDDEN;
+    return refuse_planted(r, conf, ctx, deliberate);
 }
 
 
@@ -1387,7 +1439,7 @@ serve_decoy(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
 static ngx_uint_t
 foreign_referer(ngx_http_request_t *r)
 {
-    u_char     *p, *end;
+    u_char     *p, *at, *end;
     ngx_str_t  *host = &r->headers_in.server;
 
     if (r->headers_in.referer == NULL) {
@@ -1400,6 +1452,11 @@ foreign_referer(ngx_http_request_t *r)
         return 1;
     }
     p += 3;
+    for (at = p; at < end && *at != '/' && *at != '?' && *at != '#'; at++) {
+        if (*at == '@') {
+            return 1;       /* the host comes after it; browsers never send this */
+        }
+    }
     return (size_t) (end - p) < host->len || ngx_strncasecmp(p, host->data, host->len) != 0
            || ((size_t) (end - p) > host->len && p[host->len] != '/' && p[host->len] != ':');
 }
@@ -2064,6 +2121,7 @@ event(ngx_http_request_t *r, ctx_t *ctx, ngx_str_t *out)
     e.deliberate = (ctx->decoy_key.len > 0);
     e.fetched_by = ctx->fetched_by;
     e.fetched_n = ctx->fetched_n;
+    e.downloads = ctx->fetched_by ? ctx->downloads : -1;
 
     n = tf_tx_event(ctx->pass.tx, &e, buf, sizeof(buf));
     out->data = ngx_pnalloc(r->pool, n);
@@ -2345,6 +2403,7 @@ merge_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_array_t  *all;
     ngx_str_t    *d;
     tf_file       file;
+    main_conf_t  *mcf;
 
     ngx_conf_merge_uint_value(conf->mode, prev->mode, MODE_OFF);
     ngx_conf_merge_uint_value(conf->pqc, prev->pqc, PQC_OFF);
@@ -2408,7 +2467,16 @@ merge_conf(ngx_conf_t *cf, void *parent, void *child)
         ngx_conf_log_error(NGX_LOG_EMERG, cf, 0, "tripfuse is enabled but no rules are given");
         return NGX_CONF_ERROR;
     }
-    return compile(cf, conf);
+    if (compile(cf, conf) != NGX_CONF_OK) {
+        return NGX_CONF_ERROR;
+    }
+    mcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_tripfuse_module);
+    if (conf->mode != MODE_OFF && conf->planted && !tf_rules_body_access(conf->rules) && !mcf->body_warned) {
+        mcf->body_warned = 1;
+        ngx_conf_log_error(NGX_LOG_WARN, cf, 0, "tripfuse: without \"SecRequestBodyAccess On\" in the rules, "
+                           "a planted credential is not noticed in a login form");
+    }
+    return NGX_CONF_OK;
 }
 
 

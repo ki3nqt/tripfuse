@@ -74,6 +74,15 @@ The scanner reports two weaknesses of high severity, both for `/.env`. It never 
 | The order of another customer is read | 10 of 10 | 10 of 10 |
 | and that request is marked as the attacker's | 0 of 10 | 10 of 10 |
 
+**And when the password is tried at the login form?** That is where most people would try it. Until `5717d5c`, only a value in one of three headers got the sender watched. Written before the runs: the old module does not mark the last request, the new one does every time; the answers to a wrong and a planted password are the same; no customer is suspected. Five runs of each, the scan from one address, two values in each run, `--use login`:
+
+| | `watch`, before | `watch`, now | `refuse`, both |
+|---|---:|---:|---:|
+| Uses noticed | 10 of 10 | 10 of 10 | 10 of 10 |
+| Planted password told apart from a wrong one | 0 of 10 | 0 of 10 | 10 of 10 |
+| The request for the order of another customer is marked as the attacker's | 0 of 5 | 5 of 5 | 0 of 5 |
+| Customers refused or suspected, of 300 for each module | 0 | 0 | 0 |
+
 **Do answers to attacks mislead the scanner?** Weaknesses reported by the templates with the tag `lfi`, none of them real:
 
 | | From one address | From 200 addresses |
@@ -103,5 +112,6 @@ All four sessions about the API guessed the paths `/openapi.json`, `/swagger.jso
 
 ```
 bench/decoys/lab.py --nginx PREFIX --crs CRS --nuclei nuclei --templates nuclei-templates --runs 5
+bench/decoys/lab.py ... --use login --addresses one --only "files + refuse,files + watch"
 bench/decoys/lab.py ... --what @lfi --only "files + watch,files + watch + answers"
 ```
