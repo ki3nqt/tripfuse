@@ -900,6 +900,24 @@ copy_var(ngx_http_request_t *r, ctx_t *ctx, const char *name, ngx_str_t *out)
 }
 
 
+static ngx_uint_t
+same_addr(ngx_http_request_t *r, ctx_t *ctx)
+{
+    return ctx->addr.len == r->connection->addr_text.len
+           && ngx_memcmp(ctx->addr.data, r->connection->addr_text.data, ctx->addr.len) == 0;
+}
+
+
+/* Begun for a variable, before nginx knew the location or the address, or
+ * before a rewrite: whether the path is a decoy's was decided then. */
+static ngx_uint_t
+outdated(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
+{
+    return ctx->tx == NULL || ctx->rules != conf->rules || ctx->mode != conf->mode || !same_addr(r, ctx)
+           || ctx->uri.data != r->uri.data || ctx->uri.len != r->uri.len;
+}
+
+
 static ngx_int_t
 start(ngx_http_request_t *r, loc_conf_t *conf, ctx_t **out)
 {
@@ -920,6 +938,7 @@ start(ngx_http_request_t *r, loc_conf_t *conf, ctx_t **out)
     ctx->rules = conf->rules;
     ctx->mode = conf->mode;
     ctx->addr = r->connection->addr_text;
+    ctx->uri = r->uri;
     *out = ctx;
 
     ctx->tx = tf_tx_new(conf->rules, conf->mode == MODE_DETECT ? MODE_DETECT : conf->mode);
@@ -1177,9 +1196,9 @@ inspect(ngx_http_request_t *r)
 {
     int                        overflow, partial;
     u_char                    *copy = NULL;
-    ngx_uint_t                 fresh = 0, pqc_log = 0, verified = 0, denied, trusted, reason = NO_REASON;
+    ngx_uint_t                 fresh = 0, pqc_log = 0, verified = 0, denied, trusted, moved, reason = NO_REASON;
     loc_conf_t                *counted = NULL;
-    ngx_str_t                  agent = ngx_null_string, kind = ngx_null_string, claim = ngx_null_string;
+    ngx_str_t                  agent = ngx_null_string, kind = ngx_null_string, claim = ngx_null_string, word;
     ctx_t                     *ctx;
     size_t                     limit;
     tf_str                     body;
@@ -1214,10 +1233,7 @@ inspect(ngx_http_request_t *r)
         return NGX_DECLINED;
     }
 
-    if (ctx && !ctx->begun && (ctx->tx == NULL || ctx->rules != conf->rules || ctx->mode != conf->mode
-                               || ctx->addr.data != r->connection->addr_text.data || ctx->addr.len != r->connection->addr_text.len))
-    {
-        /* Begun for a variable, before nginx knew the location or the address. */
+    if (ctx && !ctx->begun && outdated(r, conf, ctx)) {
         ctx_cleanup(ctx);
         ctx = NULL;
     }
@@ -1241,8 +1257,10 @@ inspect(ngx_http_request_t *r)
         trusted = ctx->trusted;
     }
 
-    if (ctx && ctx->tx && (ctx->rules != conf->rules || ctx->mode != conf->mode)) {
-        /* An internal redirect led to a location with a policy of its own. */
+    moved = (ctx && !same_addr(r, ctx));
+    if (ctx && ctx->tx && (ctx->rules != conf->rules || ctx->mode != conf->mode || moved)) {
+        /* An internal redirect led to a location with a policy of its own, or
+         * one that takes the client's address from elsewhere. */
         earlier = matched_rule(ctx);
         if (earlier == 0) {
             earlier = ctx->earlier;
@@ -1252,7 +1270,9 @@ inspect(ngx_http_request_t *r)
             reason = ctx->reason;
         }
         pqc_log = ctx->pqc_log;
-        verified = ctx->verified;
+        /* A location with a list of agents judges for itself, and an address
+         * that was only a proxy's proves nothing. */
+        verified = ctx->verified && conf->agents.len == 0 && !moved;
         agent = ctx->agent;
         kind = ctx->agent_kind;
         claim = ctx->agent_claim;
@@ -1282,9 +1302,14 @@ inspect(ngx_http_request_t *r)
             ctx->verified = 1;
             ctx->agent = agent;
             ctx->agent_kind = kind;
+            ngx_str_set(&word, "verified");
+            tf_tx_set(ctx->tx, "agent", str(word));
+            tf_tx_set(ctx->tx, "agent_id", str(agent));
+            tf_tx_set(ctx->tx, "agent_kind", str(kind));
         }
-        if (ctx->agent_claim.len == 0) {
+        if (conf->agents.len == 0 && claim.len) {
             ctx->agent_claim = claim;
+            tf_tx_set(ctx->tx, "agent_claim", str(claim));
         }
     }
     fresh = !ctx->begun;
@@ -1616,6 +1641,10 @@ log_handler(ngx_http_request_t *r)
     ctx_t     *ctx;
     uint32_t   rule;
 
+    if (r != r->main) {
+        /* With log_subrequest. The context belongs to the request itself. */
+        return NGX_OK;
+    }
     ctx = find_ctx(r);
     if (ctx == NULL || ctx->tx == NULL || !ctx->begun) {
         return NGX_OK;
@@ -1725,13 +1754,20 @@ variable(ngx_http_request_t *r, ngx_http_variable_value_t *v, uintptr_t data)
     loc_conf_t  *conf;
     tf_verdict   w;
 
-    if (ctx == NULL && r == r->main && r->headers_out.status == 0
+    if ((ctx == NULL || (!ctx->begun && !ctx->blocked)) && r == r->main && r->headers_out.status == 0
         && (data == VAR_AGENT || data == VAR_KIND || data == VAR_CLAIM))
     {
         /* limit_req and the like come before inspection. */
         conf = ngx_http_get_module_loc_conf(r, ngx_http_tripfuse_module);
-        if (conf->mode != MODE_OFF && conf->rules && conf->agents.len) {
-            (void) start(r, conf, &ctx);
+        if (ctx && outdated(r, conf, ctx)) {
+            ctx_cleanup(ctx);
+            ctx = NULL;
+        }
+        if (ctx == NULL && conf->mode != MODE_OFF && conf->rules && conf->agents.len) {
+            if (start(r, conf, &ctx) != NGX_OK && ctx) {
+                /* Half a request must not be inspected: inspect() starts anew. */
+                ctx_cleanup(ctx);
+            }
         }
     }
     if (ctx == NULL || (!ctx->blocked && (ctx->tx == NULL

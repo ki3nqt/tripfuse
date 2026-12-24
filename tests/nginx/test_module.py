@@ -581,6 +581,46 @@ SecRule TX:agent_id "@streq https://agent.test" "id:41,phase:1,pass,nolog,setvar
         self.assertIn("X-Early: invalid", out)
         self.assertEqual(self.curl("/?a=attack", "-A", "HelpBot"), "403")
 
+    def test_early_look_does_not_hide_the_path_of_a_decoy_that_is_rewritten(self):
+        (self.dir / "secret").write_text("s" * 40)
+        (self.dir / "env").write_text("K={{K:20}}")
+        for early in ("", "set $early $tripfuse_agent;"):
+            with self.subTest(early):
+                self.start(http="tripfuse_decoy_secret secret; tripfuse_decoy_file /.env env;",
+                           rules=BASE + 'SecRule REQUEST_URI "@contains .env" "id:46,phase:1,deny,status:402"\n',
+                           server=f"tripfuse on; tripfuse_rules_file rules.conf; tripfuse_agents agents.json; {early} rewrite ^/.env$ /x;", location="")
+                self.assertEqual(self.curl("/.env"), "402")
+                self.stop()
+
+    REAL_IP = "set_real_ip_from 127.0.0.1; real_ip_header X-Real-IP;"
+    LOCAL = [{"kind": "assistant", "names": ["HelpBot"], "networks": ["127.0.0.0/8"]}]
+
+    def test_early_look_is_taken_again_when_the_address_changes(self):
+        """Seen by limit_req, which comes before inspection."""
+        (self.dir / "agents.json").write_text(json.dumps({"agents": self.LOCAL}))
+        self.start(http="map $tripfuse_agent_kind $slow { default ''; assistant all; } limit_req_zone $slow zone=s:1m rate=1r/m;",
+                   server="tripfuse on; tripfuse_rules_file rules.conf; tripfuse_agents agents.json; set $early $tripfuse_agent_claim;",
+                   location=self.REAL_IP + "limit_req zone=s; add_header X-Kind $tripfuse_agent_kind;")
+        self.assertEqual([self.curl("/", "-A", "HelpBot", "-H", "X-Real-IP: 198.51.100.9") for _ in range(3)], ["200"] * 3)
+        self.assertEqual([self.curl("/", "-A", "HelpBot") for _ in range(2)], ["200", "503"])
+
+    def test_redirect_does_not_lend_a_kind(self):
+        for name, net in (("a", "127.0.0.0/8"), ("b", "192.0.2.0/24")):
+            (self.dir / f"{name}.json").write_text(json.dumps({"agents": [dict(self.LOCAL[0], networks=[net])]}))
+        proxy = "proxy_pass http://127.0.0.1:%d;" % self.backend.server_port
+        show = "add_header X-Kind '$tripfuse_agent/$tripfuse_agent_kind' always;"
+        self.start(rules=BASE + 'SecRule TX:agent_kind "@streq assistant" "id:47,phase:2,deny,status:402,chain"\nSecRule ARGS:deny "@streq 1"\n',
+                   server=f"""tripfuse on; tripfuse_rules_file rules.conf;
+                       location /own {{ tripfuse_agents a.json; try_files /nope /strict; }} location /strict {{ tripfuse_agents b.json; {show} {proxy} }}
+                       location /same {{ tripfuse_agents a.json; try_files /nope /same/real;
+                                        location /same/real {{ {self.REAL_IP} {show} {proxy} }} }}""", location="")
+        out = self.curl("/own", "-i", "-A", "HelpBot", code=False)
+        self.assertIn("X-Kind: invalid/", out)
+        self.assertIn("X-Kind: HelpBot/assistant", self.curl("/same", "-i", "-A", "HelpBot", code=False))
+        self.assertEqual(self.curl("/same?deny=1", "-A", "HelpBot"), "402")
+        away = ["-A", "HelpBot", "-H", "X-Real-IP: 198.51.100.9"]
+        self.assertIn("X-Kind: invalid/", self.curl("/same", "-i", *away, code=False))
+
     def test_verified_agent_stays_verified_on_an_error_page(self):
         """The error page has rules without agents, so it starts anew."""
         (self.dir / "html").mkdir()
@@ -642,6 +682,24 @@ SecRule TX:agent_id "@streq https://agent.test" "id:41,phase:1,pass,nolog,setvar
         self.assertEqual(self.curl("/a", "-d", "a=1"), "200")
         self.assertEqual(self.curl("/t"), "404")
         self.assertEqual(self.curl("/a"), "403")
+
+    def test_kind_is_kept_where_there_is_no_list_of_agents(self):
+        (self.dir / "agents.json").write_text(json.dumps({"agents": self.LOCAL}))
+        (self.dir / "other.conf").write_text('SecRuleEngine On\nSecRule TX:agent_kind|TX:agent_claim "@streq assistant" "id:1,phase:1,pass,setvar:tx.n=+1"\n'
+                                             'SecRule TX:n "@eq 2" "id:2,phase:1,deny,status:402"\n')
+        self.start(location="tripfuse on; tripfuse_rules_file rules.conf; tripfuse_agents agents.json; try_files /nope /other;",
+                   server="location /other { tripfuse on; tripfuse_rules_file other.conf; proxy_pass http://127.0.0.1:%d; }" % self.backend.server_port)
+        self.assertEqual([self.curl("/", "-A", ua) for ua in ("HelpBot", "Firefox")], ["402", "200"])
+
+    def test_logged_subrequests_do_not_count_as_requests(self):
+        self.start(http="tripfuse_tracker_zone t:1m; log_subrequest on;", location=self.TRACK.replace("paths=20", "paths=4") + "mirror /copy;",
+                   server="location = /copy { internal; return 403; }")
+        for i in range(8):  # ten errors are too many
+            self.assertEqual(self.curl(f"/missing{i}"), "404")
+        self.assertNotIn("machine-like probing", self.log())
+        for i in range(4):
+            self.curl(f"/missing{i}")
+        self.assertIn("machine-like probing", self.log())
 
     def test_full_zone_keeps_working(self):
         self.start(http="tripfuse_tracker_zone t:64k; set_real_ip_from 127.0.0.1; real_ip_header X-Real-IP;", location=self.TRACK, workers=1)
@@ -746,11 +804,14 @@ class Events(Base):
         slow = BASE.replace("100000", "5000000") + "SecResponseBodyAccess On\n" + "".join(
             f'SecRule REQUEST_BODY "@rx (?i)x[a-m]+{i}[^n-z]+y" "id:{100 + i},phase:2,deny,t:none,t:lowercase"\n' for i in range(60)) + 'SecRule RESPONSE_BODY "@contains ok" "id:90,phase:4,deny"\n'
         (self.dir / "quick.conf").write_text(BASE.replace("100000", "5000000"))
+        # Everything these need is in the body, so no shortcut spares them the reading.
+        (self.dir / "heavy.conf").write_text(BASE.replace("100000", "5000000") + "".join(
+            f'SecRule REQUEST_BODY "@rx x[a-f]{{1,6}}x|x[a-e]{{{i}}}x" "id:{100 + i},phase:2,deny,t:none,t:lowercase"\n' for i in range(1, 31)))
         proxy = "proxy_pass http://127.0.0.1:%d;" % self.backend.server_port
         self.start(http=self.HTTP.format(dir=self.dir), rules=slow, server=f"""
             location /detect {{ tripfuse detect; tripfuse_rules_file rules.conf; tripfuse_time_limit 5ms; {proxy} }}
             location /quick {{ tripfuse on; tripfuse_rules_file quick.conf; tripfuse_time_limit 20ms; {proxy} }}
-            location /first {{ tripfuse detect; tripfuse_rules_file rules.conf; tripfuse_time_limit 0; try_files /nope /quick; }}""")
+            location /first {{ tripfuse detect; tripfuse_rules_file heavy.conf; tripfuse_time_limit 0; try_files /nope /quick; }}""")
         (self.dir / "big").write_bytes(b"y" + b"xabcdefg" * 500_000)
         big = ["-H", "Content-Type: text/plain", "-H", "Expect:", "--data-binary", f"@{self.dir}/big"]
         # Reported once, although phases 3 to 5 have no time left either.
