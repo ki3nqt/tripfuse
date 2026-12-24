@@ -37,6 +37,20 @@ For the two columns with NAXSI rules the limits were set so high that nothing wa
 
 A deny list with 100,000 networks and an event for every request lowered GET with CRS from 4,394 to 4,282 requests per second. Clients on the list were refused 91,668 times a second.
 
+### 2026-12-24
+
+The same laptop, both versions side by side on one core, median of five runs:
+
+| Requests per second | CRS, `2897d66` | CRS, now | | NAXSI rules, `2897d66` | NAXSI rules, now | |
+|---|---|---|---|---|---|---|
+| GET | 4,138 | 6,106 | +48% | 32,215 | 33,410 | +4% |
+| GET, 6 parameters | 3,163 | 5,071 | +60% | 28,516 | 29,535 | +4% |
+| POST JSON, 2.4 kB | 560 | 1,320 | +136% | 6,236 | 6,871 | +10% |
+| POST form, 9.3 kB | 926 | 1,685 | +82% | 12,426 | 12,378 | 0% |
+| GET, SQL injection | 3,480 | 5,056 | +45% | 26,758 | 28,431 | +6% |
+
+"Now" is `7e49186`. The slowest texts the fuzzer found, 100 kB each, take 59 and 69 ms since `6a3870a`, before 343 and 304 ms.
+
 ## Versions
 
 nginx 1.30.9, OWASP CRS 4.32.0, tripfuse 0.2.0, ModSecurity 3.0.16 with PCRE2, YAJL and libxml2, ModSecurity-nginx from its main branch, everything built with default options. A virtual machine with two CPU cores; the load generator ran on the same machine.
