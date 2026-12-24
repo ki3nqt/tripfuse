@@ -1,0 +1,5 @@
+production:
+  host: 10.0.0.5
+  username: shop
+  password: {{DB_PASSWORD:24}}
+  replica_token: {{REPLICA:32:hex}}

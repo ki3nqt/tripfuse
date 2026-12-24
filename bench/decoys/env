@@ -1,0 +1,7 @@
+APP_ENV=production
+APP_URL=https://shop.example
+DB_HOST=10.0.0.5
+DB_USERNAME=shop
+DB_PASSWORD={{DB_PASSWORD:24}}
+# moved to /ops/7f3a/db.yml, remove here after the release
+SHOP_API_KEY={{API_KEY:40}}
