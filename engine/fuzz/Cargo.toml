@@ -1,0 +1,53 @@
+[package]
+name = "tripfuse-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+tripfuse-engine = { path = ".." }
+
+[profile.release]
+debug = 1
+overflow-checks = true
+
+[workspace]
+
+[[bin]]
+name = "bodies"
+path = "fuzz_targets/bodies.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "transforms"
+path = "fuzz_targets/transforms.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rules"
+path = "fuzz_targets/rules.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "request"
+path = "fuzz_targets/request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "agents"
+path = "fuzz_targets/agents.rs"
+test = false
+doc = false
+bench = false
