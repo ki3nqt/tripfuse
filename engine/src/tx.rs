@@ -21,8 +21,8 @@ struct Val {
 /// transformation leaves alone, share one entry and so are examined once.
 struct Text {
     bytes: Bytes,
-    /// Rule bits this text could match, once scanned.
-    bits: Option<Rc<[u64]>>,
+    /// Its rule bits in Tx::bits are known.
+    scanned: bool,
     /// Searched for planted values.
     searched: bool,
     may_change: transform::Steps,
@@ -64,15 +64,20 @@ pub struct Tx {
     vals: Vec<Val>,
     texts: Vec<Text>,
     index: HashMap<Bytes, u32>,
+    /// For each text one bit per rule: could it match? See Prefilter.
+    bits: Vec<u64>,
     /// [text * chains + chain] -> transformed text + 1, or 0 if not computed.
+    /// For a multiMatch chain it is the place in `stages` + 1.
     done: Vec<u32>,
     /// Same per single transformation: many chains start with the same steps.
     steps: Vec<[u32; transform::COUNT]>,
-    /// Same, for multiMatch chains: every intermediate text.
-    stages: HashMap<(u32, u32), Rc<[u32]>>,
-    /// Rules that could match something in a whole collection, per chain.
-    unions: HashMap<(usize, usize), Rc<[u64]>>,
-    groups: HashMap<usize, Rc<[u64]>>,
+    /// For multiMatch chains, lists of all intermediate texts, one after the
+    /// other, each with its length in front.
+    stages: Vec<u32>,
+    /// Rules that could match something in a whole collection.
+    unions: Unions,
+    /// The same for what a group of rules looks at.
+    groups: Unions,
     tx: HashMap<Vec<u8>, Vec<u8>>,
     matched: Vec<Matched>,
     pub mode: Mode,
@@ -105,9 +110,45 @@ pub struct Tx {
     pub trace: std::rc::Rc<std::cell::RefCell<HashMap<u32, u128>>>,
 }
 
+/// What a chain makes of one text.
+enum Seen {
+    One(u32),
+    /// Places in Tx::stages.
+    List(std::ops::Range<usize>),
+}
+
+/// Rule bits by number, until something they were made from changes.
+#[derive(Default)]
+struct Unions {
+    /// Place in `bits` + 1, or 0 if not known.
+    at: Vec<u32>,
+    bits: Vec<Rc<[u64]>>,
+}
+
+impl Unions {
+    fn clear(&mut self, size: usize) {
+        self.at.clear();
+        self.at.resize(size, 0);
+        self.bits.clear();
+    }
+    fn get(&self, n: usize) -> Option<&Rc<[u64]>> {
+        self.bits.get((self.at[n] as usize).wrapping_sub(1))
+    }
+    fn insert(&mut self, n: usize, bits: Vec<u64>) -> Rc<[u64]> {
+        let bits: Rc<[u64]> = bits.into();
+        self.bits.push(bits.clone());
+        self.at[n] = self.bits.len() as u32;
+        bits
+    }
+}
+
 /// Overlapping occurrences of lower-case `s` in `v`, ignoring case.
 fn occurrences(v: &[u8], s: &[u8]) -> usize {
     if s.is_empty() { 0 } else { v.windows(s.len()).filter(|w| w.eq_ignore_ascii_case(s)).count() }
+}
+
+fn has(bits: &[u64], bit: usize) -> bool {
+    bits[bit / 64] >> (bit % 64) & 1 == 1
 }
 
 /// Letters, digits and _ only: a single token, which is never an injection.
@@ -156,7 +197,7 @@ impl Tx {
         let c = &rules.cfg;
         Tx {
             vars: vec![Vec::new(); VAR_COUNT], vals: Vec::with_capacity(64), texts: Vec::with_capacity(64),
-            index: HashMap::with_capacity(64), done: vec![], steps: vec![], stages: HashMap::new(), unions: HashMap::new(), groups: HashMap::new(), tx: HashMap::with_capacity(64), matched: vec![], mode: mode.unwrap_or(c.mode),
+            index: HashMap::with_capacity(64), bits: vec![], done: vec![], steps: vec![], stages: vec![], unions: Unions::default(), groups: Unions::default(), tx: HashMap::with_capacity(64), matched: vec![], mode: mode.unwrap_or(c.mode),
             hits: vec![], verdict: None, would: None, allow_all: false, allow_request: false,
             removed: Default::default(), excluded: vec![], processor: None, force_body: false,
             body_access: c.body_access, resp_access: c.resp_access, remote: None, content_type: vec![], content_types: 0, body_failed: false,
@@ -183,7 +224,8 @@ impl Tx {
         let i = self.texts.len() as u32;
         self.index.insert(bytes.clone(), i);
         let may_change = transform::may_change(&bytes);
-        self.texts.push(Text { bytes, bits: None, searched: false, may_change });
+        self.texts.push(Text { bytes, scanned: false, searched: false, may_change });
+        self.bits.resize(self.texts.len() * self.rules.words(), 0);
         self.done.resize(self.texts.len() * self.rules.chains.len(), 0);
         self.steps.push([0; transform::COUNT]);
         i
@@ -517,97 +559,109 @@ impl Tx {
     }
 
     /// The text before and after each step that changed it; the last entry is
-    /// the fully transformed text.
-    fn all_stages(&mut self, text: u32, chain: usize) -> Rc<[u32]> {
-        if let Some(s) = self.stages.get(&(text, chain as u32)) {
-            return s.clone();
+    /// the fully transformed text. Returns places in `stages`, none if there is
+    /// only the text itself.
+    fn all_stages(&mut self, text: u32, chain: usize) -> std::ops::Range<usize> {
+        if self.texts[text as usize].may_change & self.rules.chains[chain].all == 0 {
+            return 0..0;
         }
-        let rules = self.rules.clone();
-        let (mut cur, mut out) = (text, vec![text]);
-        for t in &rules.chains[chain].steps {
-            let next = self.step(cur, *t);
-            if next != cur {
-                out.push(next);
-                cur = next;
+        let slot = text as usize * self.rules.chains.len() + chain;
+        if self.done[slot] == 0 {
+            let rules = self.rules.clone();
+            let start = self.stages.len();
+            self.stages.extend([0, text]);
+            let mut cur = text;
+            for t in &rules.chains[chain].steps {
+                let next = self.step(cur, *t);
+                if next != cur {
+                    self.stages.push(next);
+                    cur = next;
+                }
             }
+            self.stages[start] = (self.stages.len() - start - 1) as u32;
+            self.done[slot] = start as u32 + 1;
         }
-        let out: Rc<[u32]> = out.into();
-        self.stages.insert((text, chain as u32), out.clone());
-        out
+        let start = self.done[slot] as usize;
+        start..start + self.stages[start - 1] as usize
     }
 
-    fn scan(&mut self, text: u32) -> Rc<[u64]> {
-        if let Some(b) = &self.texts[text as usize].bits {
-            return b.clone();
+    /// The texts that rules with this chain see in place of `text`.
+    fn seen(&mut self, text: u32, chain: usize) -> Seen {
+        if self.rules.chains[chain].multi {
+            let list = self.all_stages(text, chain);
+            if list.is_empty() { Seen::One(text) } else { Seen::List(list) }
+        } else {
+            Seen::One(self.transformed(text, chain))
         }
-        let rules = self.rules.clone();
-        let bits: Rc<[u64]> = match &rules.prefilter {
-            None => Rc::from([]),
-            Some(p) => {
-                let bytes = &self.texts[text as usize].bytes[..];
-                self.budget.take(bytes.len());
-                let mut bits = p.start.clone();
-                for m in p.ac.find_overlapping_iter(bytes) {
-                    for b in &p.bits[m.pattern().as_usize()] {
-                        bits[*b as usize / 64] |= 1 << (b % 64);
-                    }
-                }
-                let seen = bytes.iter().fold(0, |m, b| m | p.sets_of[*b as usize]);
-                for (bit, need) in &p.needs {
-                    if seen & need != *need {
-                        bits[*bit as usize / 64] &= !(1 << (bit % 64));
-                    }
-                }
-                bits.into()
+    }
+
+    fn next_seen(&self, seen: &mut Seen) -> Option<u32> {
+        match seen {
+            Seen::One(text) => {
+                let text = *text;
+                *seen = Seen::List(0..0);
+                Some(text)
             }
-        };
-        self.texts[text as usize].bits = Some(bits.clone());
+            Seen::List(list) => list.next().map(|n| self.stages[n]),
+        }
+    }
+
+    /// The rules this text could match.
+    fn scan(&mut self, text: u32) -> &[u64] {
+        let words = self.rules.words();
+        let bits = &mut self.bits[text as usize * words..][..words];
+        let text = &mut self.texts[text as usize];
+        if let Some(p) = self.rules.prefilter.as_ref().filter(|_| !text.scanned) {
+            self.budget.take(text.bytes.len());
+            p.scan(&text.bytes, bits);
+            text.scanned = true;
+        }
         bits
     }
 
     fn add_bits(&mut self, union: &mut [u64], text: u32, chain: usize) {
-        let one;
-        let many;
-        let texts: &[u32] = if self.rules.chains[chain].multi {
-            many = self.all_stages(text, chain);
-            &many
-        } else {
-            one = [self.transformed(text, chain)];
-            &one
-        };
-        for t in texts {
-            for (u, b) in union.iter_mut().zip(self.scan(*t).iter()) {
+        let mut seen = self.seen(text, chain);
+        while let Some(t) = self.next_seen(&mut seen) {
+            for (u, b) in union.iter_mut().zip(self.scan(t)) {
                 *u |= b;
             }
         }
+    }
+
+    /// Union, over every value of a variable, of the rules it could match. None
+    /// when the time is up.
+    fn union_bits(&mut self, var: Var, chain: usize) -> Option<Rc<[u64]>> {
+        let key = var as usize * self.rules.chains.len() + chain;
+        if let Some(b) = self.unions.get(key) {
+            return Some(b.clone());
+        }
+        let mut whole = vec![0u64; self.rules.words()];
+        for n in 0..self.vars[var as usize].len() {
+            if self.budget.over {
+                return None;
+            }
+            let text = self.vals[self.vars[var as usize][n] as usize].text;
+            self.add_bits(&mut whole, text, chain);
+        }
+        Some(self.unions.insert(key, whole))
     }
 
     /// Union, over every value a group of rules looks at, of the rules it could
     /// match. Exclusions are ignored here, which only errs towards running a rule.
     /// Incomplete, and not kept, when the time is up.
     fn group_bits(&mut self, group: usize) -> Rc<[u64]> {
-        if let Some(b) = self.groups.get(&group) {
+        if let Some(b) = self.groups.get(group) {
             return b.clone();
         }
         let rules = self.rules.clone();
         let g = &rules.groups[group];
-        let words = rules.prefilter.as_ref().map_or(0, |p| p.start.len());
-        let mut union = vec![0u64; words];
+        let mut union = vec![0u64; rules.words()];
         for t in g.targets.iter().filter(|t| !t.exclude) {
             if matches!(t.sel, Sel::All) {
-                let key = (t.var as usize, g.chain_id);
-                if !self.unions.contains_key(&key) {
-                    let mut whole = vec![0u64; words];
-                    for n in 0..self.vars[key.0].len() {
-                        if self.budget.over {
-                            return union.into();
-                        }
-                        let text = self.vals[self.vars[key.0][n] as usize].text;
-                        self.add_bits(&mut whole, text, g.chain_id);
-                    }
-                    self.unions.insert(key, whole.into());
-                }
-                for (u, b) in union.iter_mut().zip(self.unions[&key].iter()) {
+                let Some(whole) = self.union_bits(t.var, g.chain_id) else {
+                    return union.into();
+                };
+                for (u, b) in union.iter_mut().zip(whole.iter()) {
                     *u |= b;
                 }
             } else {
@@ -624,9 +678,7 @@ impl Tx {
                 }
             }
         }
-        let union: Rc<[u64]> = union.into();
-        self.groups.insert(group, union.clone());
-        union
+        self.groups.insert(group, union)
     }
 
     fn is_excluded(&self, targets: &[Target], rule: Option<u32>, var: Var, key: &[u8]) -> bool {
@@ -642,10 +694,7 @@ impl Tx {
         let last = self.matched.last();
         match t.var {
             Var::Tx => match &t.sel {
-                Sel::Key(k) => {
-                    let k = k.to_ascii_lowercase();
-                    self.tx.get(&k).map(|v| (k, v.clone())).into_iter().collect()
-                }
+                Sel::Key(k) => self.tx.get(&k[..]).map(|v| (k.clone(), v.clone())).into_iter().collect(),
                 sel => {
                     let mut all: Vec<_> = self.tx.iter().filter(|(k, _)| sel.matches(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
                     all.sort();
@@ -802,6 +851,15 @@ impl Tx {
             self.run_setvars(link, 1);
             return true;
         }
+        // A single TX variable, as in the many rules that only look at settings:
+        // most do not match, and then nothing has to be copied.
+        if let ([Target { var: Var::Tx, sel: Sel::Key(k), count: false, exclude: false }], true) = (&link.targets[..], link.transforms.is_empty()) {
+            let Some(v) = self.tx.get(&k[..]) else { return false };
+            self.budget.take(v.len());
+            if self.test(&link.op, v, &mut None) == link.negate {
+                return false;
+            }
+        }
         let previous = std::mem::take(&mut self.matched);
         // Dynamic targets of this link refer to the previous link's matches.
         let mut dynamic: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
@@ -835,14 +893,33 @@ impl Tx {
         let mut any = false;
 
         for t in link.targets.iter().filter(|t| !t.exclude && !t.count && !t.var.dynamic()) {
+            if let Some(bit) = link.bit {
+                // None of the values of this variable?
+                if self.unions.get(t.var as usize * self.rules.chains.len() + link.chain_id).is_some_and(|b| !has(b, bit)) {
+                    continue;
+                }
+            }
             for n in 0..self.vars[t.var as usize].len() {
                 if self.budget.over {
                     return false;
                 }
                 let id = self.vars[t.var as usize][n];
+                let val = &self.vals[id as usize];
+                let (text, size) = (val.text, val.key.len());
+                if !matches!(t.sel, Sel::All) && !t.sel.matches(&val.key) {
+                    self.budget.take(size);
+                    continue;
+                }
+                self.budget.take(size);
+                // The bit rules out most values, so look at it before anything else.
+                let mut seen = self.seen(text, link.chain_id);
+                if let (Seen::One(text), Some(bit)) = (&seen, link.bit) {
+                    if !has(self.scan(*text), bit) {
+                        continue;
+                    }
+                }
                 let key = self.vals[id as usize].key.clone();
-                self.budget.take(key.len());
-                if !t.sel.matches(&key) || self.is_excluded(&link.targets, Some(rule.id), t.var, &key) {
+                if self.is_excluded(&link.targets, Some(rule.id), t.var, &key) {
                     continue;
                 }
                 let name = || {
@@ -853,39 +930,20 @@ impl Tx {
                     }
                     name
                 };
-                let text = self.vals[id as usize].text;
-                if link.multi {
-                    for stage in self.all_stages(text, link.chain_id).iter() {
-                        if self.budget.over {
-                            return false;
-                        }
-                        if let Some(bit) = link.bit {
-                            if self.scan(*stage)[bit / 64] >> (bit % 64) & 1 == 0 {
-                                continue;
-                            }
-                        }
-                        let v = self.texts[*stage as usize].bytes.clone();
-                        let mut caps = link.capture.then(Vec::new);
-                        self.budget.take(v.len());
-                        if self.test(&link.op, &v, &mut caps) != link.negate {
-                            any = true;
-                            self.on_match(link, name(), v, caps);
-                        }
+                while let Some(text) = self.next_seen(&mut seen) {
+                    if self.budget.over {
+                        return false;
                     }
-                    continue;
-                }
-                let text = self.transformed(text, link.chain_id);
-                if let Some(bit) = link.bit {
-                    if self.scan(text)[bit / 64] >> (bit % 64) & 1 == 0 {
+                    if link.multi && link.bit.is_some_and(|bit| !has(self.scan(text), bit)) {
                         continue;
                     }
-                }
-                let v = self.texts[text as usize].bytes.clone();
-                self.budget.take(v.len());
-                let mut caps = link.capture.then(Vec::new);
-                if self.test(&link.op, &v, &mut caps) != link.negate {
-                    any = true;
-                    self.on_match(link, name(), v, caps);
+                    let v = self.texts[text as usize].bytes.clone();
+                    self.budget.take(v.len());
+                    let mut caps = link.capture.then(Vec::new);
+                    if self.test(&link.op, &v, &mut caps) != link.negate {
+                        any = true;
+                        self.on_match(link, name(), v, caps);
+                    }
                 }
             }
         }
@@ -929,8 +987,7 @@ impl Tx {
                     self.set(Var::ReqbodyProcessor, name);
                     // The variable changed within a phase, so what the
                     // prefilter found out about it no longer holds.
-                    self.groups.clear();
-                    self.unions.clear();
+                    self.forget_unions();
                 }
                 Ctl::ForceBody(b) => self.force_body = *b,
                 Ctl::BodyAccess(b) => self.body_access = *b,
@@ -940,9 +997,13 @@ impl Tx {
         }
     }
 
+    fn forget_unions(&mut self) {
+        self.groups.clear(self.rules.groups.len());
+        self.unions.clear(VAR_COUNT * self.rules.chains.len());
+    }
+
     fn prepare(&mut self, phase: usize) {
-        self.groups.clear();
-        self.unions.clear();
+        self.forget_unions();
         if phase == 1 {
             let p: &[u8] = match self.body_processor() {
                 Some(Processor::Urlencoded) => b"URLENCODED",
@@ -1004,7 +1065,7 @@ impl Tx {
             let _timer = Timer(std::time::Instant::now(), rule.id, self.trace.clone());
             // Cheapest test first: can any value contain what this rule needs?
             if let Some(bit) = rule.links[0].bit {
-                let possible = self.group_bits(rule.links[0].group)[bit / 64] >> (bit % 64) & 1 == 1;
+                let possible = has(&self.group_bits(rule.links[0].group), bit);
                 if self.budget.over {
                     break;
                 }

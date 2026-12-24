@@ -231,6 +231,31 @@ pub struct Prefilter {
     pub needs: Vec<(u32, u128)>,
 }
 
+impl Prefilter {
+    /// Sets the bits of the rules that this text could match.
+    pub fn scan(&self, text: &[u8], bits: &mut [u64]) {
+        bits.copy_from_slice(&self.start);
+        for m in self.ac.find_overlapping_iter(text) {
+            for b in &self.bits[m.pattern().as_usize()] {
+                bits[*b as usize / 64] |= 1 << (b % 64);
+            }
+        }
+        let seen = text.iter().fold(0, |m, b| m | self.sets_of[*b as usize]);
+        for (bit, need) in &self.needs {
+            if seen & need != *need {
+                bits[*bit as usize / 64] &= !(1 << (bit % 64));
+            }
+        }
+    }
+}
+
+impl RuleSet {
+    /// Length of a set with one bit for each rule in the prefilter.
+    pub fn words(&self) -> usize {
+        self.prefilter.as_ref().map_or(0, |p| p.start.len())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Chain {
     pub steps: Vec<T>,
@@ -472,6 +497,8 @@ fn parse_target(s: &str) -> Result<Target, Error> {
         // Most likely a regex that is not closed. As a plain name it would
         // match nothing and hide the targets after it.
         Some(k) if k.starts_with('/') => return Err(format!("selector {k} is not a complete /regex/")),
+        // Looked up directly, and stored in lower case.
+        Some(k) if var == Var::Tx => Sel::Key(k.as_bytes().to_ascii_lowercase()),
         Some(k) => Sel::Key(k.as_bytes().to_vec()),
     };
     Ok(Target { var, sel, count, exclude })

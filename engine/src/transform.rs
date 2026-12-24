@@ -462,6 +462,19 @@ fn cmd_line(s: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Does this path have nothing that normalize_path would change?
+fn is_normal(s: &[u8]) -> bool {
+    let mut rest = s;
+    while let Some(n) = memchr::memchr(b'/', rest) {
+        let seg = &rest[..n];
+        if seg == b"." || seg == b".." || (n == 0 && rest.len() != s.len()) {
+            return false;
+        }
+        rest = &rest[n + 1..];
+    }
+    rest != b"." && rest != b".."
+}
+
 fn normalize_path(s: &[u8], win: bool) -> Vec<u8> {
     if s.is_empty() {
         return Vec::new();
@@ -654,6 +667,7 @@ pub fn apply(t: T, s: &[u8]) -> Option<Vec<u8>> {
         T::RemoveComments => remove_comments(s),
         T::RemoveCommentsChar => remove_comments_char(s),
         T::CmdLine => cmd_line(s),
+        T::NormalizePath if is_normal(s) => return None,
         T::NormalizePath => normalize_path(s, false),
         T::NormalizePathWin => normalize_path(s, true),
         T::HexEncode => to_hex(s),
@@ -720,6 +734,23 @@ mod tests {
         for t in ALL {
             assert_eq!(skipped[t as usize] == 0, ALWAYS & bit(t) != 0, "{t:?}");
         }
+    }
+
+    #[test]
+    fn normal_paths_stay_as_they_are() {
+        let pieces = [&b"/"[..], b".", b"..", b"a", b"b.c", b"/", b"\\"];
+        let mut normal = 0;
+        for n in 0..7u32.pow(6) {
+            let s: Vec<u8> = (0..6).flat_map(|i| pieces[(n / 7u32.pow(i) % 7) as usize][..].iter().copied()).collect();
+            for s in [&s[..], &s[..s.len() / 2]] {
+                if is_normal(s) {
+                    normal += 1;
+                    assert_eq!(normalize_path(s, false), s, "{:?}", String::from_utf8_lossy(s));
+                }
+            }
+        }
+        assert!(normal > 1000);
+        assert!(is_normal(b"") && is_normal(b"/") && is_normal(b"/a/") && is_normal(b"12.50"));
     }
 
     /// The table speaks about single bytes, so try all of them, all pairs, and
