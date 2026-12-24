@@ -9,6 +9,7 @@
 | [`roadmap.md`](roadmap.md) | What comes after the current plan | Yes |
 | [`prior-art.md`](prior-art.md) | Related projects, their strengths and weaknesses, and our gaps | Yes |
 | [`upgrading.md`](upgrading.md) | What an operator has to check before a new version | Add a section per version |
+| [`decoys.md`](decoys.md) | What decoys achieve against a public scanner: method, criteria, results | Replace with newer runs |
 | [`benchmarks.md`](benchmarks.md) | Measured results, with the command and versions | Replace with newer runs |
 
 ## Conventions
@@ -35,3 +36,4 @@
 | [11. Decoy files with planted credentials, the same for every client](adr/0011-decoy-files.md) | Accepted |
 | [12. Keep what an agent proves apart from what it claims](adr/0012-kinds-of-agents.md) | Accepted |
 | [13. No delays; decoy files that lead to each other instead](adr/0013-no-delays.md) | Proposed |
+| [14. Watch a client that uses a planted credential; bait for held clients](adr/0014-watch-instead-of-refuse.md) | Proposed |

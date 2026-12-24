@@ -89,6 +89,7 @@ server {
 | `tripfuse_decoy PATH ...` | Paths nobody should open. The answer is 404 and the client is held |
 | `tripfuse_decoy_file PATH FILE` | A decoy that answers with the content of FILE and planted credentials, see [below](#decoy-files). In `http` and `server` |
 | `tripfuse_decoy_secret FILE` | Secret from which planted credentials are made, at least 32 characters. Further lines hold earlier secrets that are still recognised |
+| `tripfuse_decoy_use refuse \| watch` | What happens to a request with a planted credential, see [below](#decoy-files). Default `refuse` |
 | `tripfuse_deny NETWORK \| FILE ... \| off` | Refuse these clients before any rule runs. A file has one network per line, `#` starts a comment |
 | `tripfuse_allow NETWORK \| FILE ... \| off` | Never hold these clients, and let them in although they are on the deny list. The rules still apply to them |
 | `tripfuse_tracker_zone NAME:SIZE` | Shared memory for client behaviour, in `http` |
@@ -96,11 +97,11 @@ server {
 | `tripfuse_pqc off \| log \| require` | Policy for post-quantum key exchange |
 | `tripfuse_metrics` | Only in a `location`, which then answers with [metrics](#metrics). Nothing is counted without it |
 
-Variables for logs: `$tripfuse_action`, `$tripfuse_rule`, `$tripfuse_score`, `$tripfuse_agent`, `$tripfuse_agent_kind`, `$tripfuse_agent_claim`, `$tripfuse_pqc`, `$tripfuse_event`, `$tripfuse_log`. Variables for rules: `TX:agent`, `TX:agent_id`, `TX:agent_kind`, `TX:agent_claim`, `TX:tls_group`, `TX:pqc`, `TX:decoy`, `TX:decoy_credential`, `TX:client_paths`, `TX:client_errors`, `TX:client_hits`.
+Variables for logs: `$tripfuse_action`, `$tripfuse_rule`, `$tripfuse_score`, `$tripfuse_agent`, `$tripfuse_agent_kind`, `$tripfuse_agent_claim`, `$tripfuse_pqc`, `$tripfuse_event`, `$tripfuse_log`, `$tripfuse_watched`, `$tripfuse_decoy_key`. Variables for rules: `TX:agent`, `TX:agent_id`, `TX:agent_kind`, `TX:agent_claim`, `TX:tls_group`, `TX:pqc`, `TX:decoy`, `TX:decoy_credential`, `TX:client_held`, `TX:client_watched`, `TX:client_paths`, `TX:client_errors`, `TX:client_hits`.
 
 ### Events for other systems
 
-`$tripfuse_event` is one JSON object about the request. `$tripfuse_log` is `1` if the request was refused or would have been:
+`$tripfuse_event` is one JSON object about the request. `$tripfuse_log` is `1` if the request was refused or would have been, or comes from a watched client:
 
 ```nginx
 log_format tripfuse_json escape=none '$tripfuse_event';
@@ -177,13 +178,30 @@ tripfuse_decoy_file   /.env             /etc/tripfuse/decoys/env;
 tripfuse_decoy_file   /old/deploy.yml   /etc/tripfuse/decoys/deploy.yml;
 ```
 
-In a file, `{{DB_PASSWORD:24}}` becomes 24 letters and digits. `{{NAME:LENGTH:KIND}}` also knows the kinds `hex` and `base32` (capitals and 2 to 7). The values are the same for every client and differ between installations. Nothing happens to a client that reads the file. A request that contains one of the values, anywhere the rules look or in Basic credentials, is refused, and the event says which value it was and who had downloaded it:
+In a file, `{{DB_PASSWORD:24}}` becomes 24 letters and digits. `{{NAME:LENGTH:KIND}}` also knows the kinds `hex` and `base32` (capitals and 2 to 7). The values are the same for every client and differ between installations. Nothing happens to a client that reads the file, and one that is held can read it too: a scanner is usually held before it comes to the file. A request that contains one of the values, anywhere the rules look or in Basic credentials, is refused, and the event says which value it was and who had downloaded it:
 
 ```json
-{"client":"203.0.113.9","path":"/api","status":403,"action":"blocked","reason":"decoy_credential","planted":["DB_PASSWORD"],"fetched_by":[{"client":"192.0.2.1","path":"/.env","seconds_ago":840}]}
+{"client":"203.0.113.9","path":"/api","status":403,"action":"blocked","reason":"decoy_credential","planted":["DB_PASSWORD"],"deliberate":true,"fetched_by":[{"client":"192.0.2.1","path":"/.env","seconds_ago":840}]}
 ```
 
-The sender is also held if the value came in `Authorization: Bearer`, `X-Api-Key` or `X-Auth-Token`. Elsewhere, a link on another site could have made an innocent browser send it. The addresses in `fetched_by` could have passed the value on, no more than that; they need `tripfuse_tracker`.
+The sender is also held if the value came in `Authorization: Bearer`, `X-Api-Key` or `X-Auth-Token`; the event then says `"deliberate":true`. Elsewhere, a link on another site could have made an innocent browser send it. The addresses in `fetched_by` could have passed the value on, no more than that; they need `tripfuse_tracker`.
+
+**Refuse or watch.** An attacker who tries a wrong credential and a planted one sees two different answers when only the second is refused by nginx, and knows which is which. With `tripfuse_decoy_use watch;` the request goes on to the application, which refuses the credential in its own words because it works nowhere. The event is the same, with the action `detected`. The sender is not held but watched, for the time in `hold=`: its requests go into the event log with `"watched":true`, also the harmless ones, and rules see `TX:client_watched`. Choose by what you want more:
+
+| | `refuse` | `watch` |
+|---|---|---|
+| The sender | Is locked out, until it changes its address | Notices nothing, and shows what it does next |
+| Others behind the same address | Are locked out too | Notice nothing |
+| Weaknesses that no rule knows | Out of reach from this address | Within reach, and in the event log |
+
+With `watch`, a planted credential can even work: `$tripfuse_decoy_key` is the name of the planted value in the request, if it came in one of the three headers above. Send these requests to a copy of the application with invented data. Do not choose by `$tripfuse_watched` there, or others behind the same address get the copy as well.
+
+```nginx
+map $tripfuse_decoy_key $app { default shop; API_KEY shop_copy; }   # both are upstreams
+location / { tripfuse_decoy_use watch; proxy_pass http://$app; }
+```
+
+What this achieves against a public scanner is measured in [docs/decoys.md](docs/decoys.md). The reasons are in [ADR 14](docs/adr/0014-watch-instead-of-refuse.md).
 
 **Let one file lead to the next.** Mention the path of a second decoy in the first, a path that nobody would guess. Scanners that try a list of names stop at the first file; an event for the second path means that somebody read the first and followed it. Each step should cost an attacker who works with a language model time and tokens, also with many sessions in parallel, and costs the server as much as a small static file. A placeholder with the same name, length and kind has the same value in every file, so the files do not contradict each other.
 

@@ -36,6 +36,8 @@ typedef struct {
     tf_str  time, client, method, host, path, action, reason, agent, agent_kind, agent_claim;
     int     status;
     int     post_quantum;   /* 1 yes, 0 no, -1 unknown */
+    int     watched;
+    int     deliberate;     /* use of a planted value */
     const tf_fetch *fetched_by;  /* `when` in seconds before now */
     size_t  fetched_n;
 } tf_event;
@@ -95,6 +97,7 @@ int        tf_decoys_add(tf_decoys *d, const char *path, const char *file, char 
 int        tf_decoys_find(const tf_decoys *d, tf_str path, tf_file *out);
 int        tf_tx_watch(tf_tx *t, const tf_decoys *d);
 int        tf_tx_planted(tf_tx *t, uint64_t *files, size_t max, int *deliberate);
+size_t     tf_tx_planted_name(tf_tx *t, unsigned char *buf, size_t len);
 int        tf_tx_from_elsewhere(tf_tx *t);
 
 #endif

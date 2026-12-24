@@ -1,5 +1,12 @@
 # Upgrading
 
+## After the watching of clients of 2026-12-24
+
+- **Restart nginx, do not only reload it.** The tracker zone has a new layout, and a reload keeps the old memory.
+- A held client gets the files of `tripfuse_decoy_file`. Before, it got 403 there like everywhere.
+- Events with `planted` also have `deliberate`. The rest only changes with `tripfuse_decoy_use watch`.
+- If you call the C interface yourself: `tf_event` has two more numbers.
+
 ## After the metrics of 2026-12-24
 
 - **Restart nginx, do not only reload it.** The tracker zone has a new layout, and a reload keeps the old memory.

@@ -93,6 +93,7 @@ typedef struct {
     ngx_array_t    *decoys;      /* ngx_str_t */
     ngx_array_t    *decoy_files; /* ngx_keyval_t: path, file */
     ngx_str_t       decoy_secret;
+    ngx_uint_t      decoy_use;   /* what follows when a planted value comes back */
     tf_decoys      *planted;
     tf_list        *allow;
     tf_list        *deny;
@@ -105,6 +106,7 @@ typedef struct {
     u_char             addr[16];
     time_t             window_start;
     time_t             held_until;
+    time_t             watched_until;
     uint64_t           paths[PATH_WORDS];
     uint32_t           errors;
     uint32_t           hits;
@@ -159,6 +161,7 @@ typedef struct {
     ngx_str_t     kind;          /* proved */
     unsigned      verified:1;
     unsigned      claimed:1;
+    unsigned      watched:1;     /* used a planted value lately */
 } who_t;
 
 /* The request itself. Nothing here is ever reset. */
@@ -173,6 +176,7 @@ typedef struct {
     ngx_str_t     redirect;      /* Location of a refusal, until it is sent */
     tf_fetch     *fetched_by;
     ngx_uint_t    fetched_n;
+    ngx_str_t     decoy_key;     /* name of the planted value that the sender chose to use */
     unsigned      blocked:1;
     unsigned      answered:1;    /* with a decoy file */
     unsigned      lured:1;       /* perhaps sent by way of a link */
@@ -211,6 +215,13 @@ static ngx_conf_enum_t  pqc_modes[] = {
     { ngx_null_string, 0 }
 };
 
+enum { USE_REFUSE, USE_WATCH };
+static ngx_conf_enum_t  decoy_uses[] = {
+    { ngx_string("refuse"), USE_REFUSE },
+    { ngx_string("watch"), USE_WATCH },
+    { ngx_null_string, 0 }
+};
+
 #define ANYWHERE  NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF
 
 static ngx_command_t  commands[] = {
@@ -235,6 +246,8 @@ static ngx_command_t  commands[] = {
       NGX_HTTP_LOC_CONF_OFFSET, 0, NULL },
     { ngx_string("tripfuse_decoy_secret"), NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_CONF_TAKE1, ngx_conf_set_str_slot,
       NGX_HTTP_LOC_CONF_OFFSET, offsetof(loc_conf_t, decoy_secret), NULL },
+    { ngx_string("tripfuse_decoy_use"), ANYWHERE|NGX_CONF_TAKE1, ngx_conf_set_enum_slot,
+      NGX_HTTP_LOC_CONF_OFFSET, offsetof(loc_conf_t, decoy_use), decoy_uses },
     { ngx_string("tripfuse_allow"), ANYWHERE|NGX_CONF_1MORE, set_list,
       NGX_HTTP_LOC_CONF_OFFSET, offsetof(loc_conf_t, allow), NULL },
     { ngx_string("tripfuse_deny"), ANYWHERE|NGX_CONF_1MORE, set_list,
@@ -474,7 +487,7 @@ client_find(tracker_conf_t *t, u_char *addr, ngx_uint_t create)
         q = ngx_queue_last(&sh->lru);
         for (i = 0; i < 16 && ngx_queue_prev(q) != ngx_queue_sentinel(&sh->lru); i++) {
             c = ngx_queue_data(q, client_t, queue);
-            if (c->held_until <= now || c->addr[8]) {
+            if ((c->held_until <= now && c->watched_until <= now) || c->addr[8]) {
                 break;
             }
             q = ngx_queue_prev(q);
@@ -540,6 +553,7 @@ tracker_check(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
     c = client_find(conf->tracker, addr, 0);
     if (c != NULL) {
         ctx->pass.client_held = (c->held_until > ngx_time());
+        ctx->who.watched |= (c->watched_until > ngx_time());
         if (ngx_time() - c->window_start < conf->tracker->window) {
             paths = count_paths(c);
             errors = c->errors;
@@ -549,6 +563,7 @@ tracker_check(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
     ngx_shmtx_unlock(&pool->mutex);
 
     set_number(ctx->pass.tx, "client_held", ctx->pass.client_held);
+    set_number(ctx->pass.tx, "client_watched", ctx->who.watched);
     set_number(ctx->pass.tx, "client_paths", paths);
     set_number(ctx->pass.tx, "client_errors", errors);
     set_number(ctx->pass.tx, "client_hits", hits);
@@ -583,6 +598,37 @@ tracker_hold(ngx_http_request_t *r, loc_conf_t *conf, const char *why)
     if (newly) {
         ngx_log_error(NGX_LOG_WARN, r->connection->log, 0, "tripfuse: client %s for %T s: %s",
                       conf->mode == MODE_ON ? "held" : "would be held", t->hold, why);
+    }
+}
+
+
+/* The other way to deal with a client that used a planted value: it notices
+ * nothing, and what it does from now on is reported. */
+static void
+tracker_watch(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
+{
+    u_char            addr[16];
+    client_t         *c;
+    ngx_uint_t        newly = 0;
+    tracker_conf_t   *t = conf->tracker;
+    ngx_slab_pool_t  *pool;
+
+    ctx->who.watched = 1;
+    if (t == NULL || t->zone == NULL || !client_addr(r, conf, addr)) {
+        return;
+    }
+    pool = (ngx_slab_pool_t *) t->zone->shm.addr;
+
+    ngx_shmtx_lock(&pool->mutex);
+    c = client_find(t, addr, 1);
+    if (c != NULL) {
+        newly = (c->watched_until <= ngx_time());
+        c->watched_until = ngx_time() + t->hold;
+    }
+    ngx_shmtx_unlock(&pool->mutex);
+
+    if (newly) {
+        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0, "tripfuse: client watched for %T s", t->hold);
     }
 }
 
@@ -688,9 +734,13 @@ tracker_update(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx, ngx_uint_t h
     tracker_conf_t   *t = conf->tracker;
     ngx_slab_pool_t  *pool;
 
-    /* A request refused because of a hold is not new evidence, and one that
-     * somebody else can have caused is none at all. */
-    if (t == NULL || t->zone == NULL || ctx->pass.client_held || ctx->pass.trusted || ctx->lured || !client_addr(r, conf, addr)) {
+    /* A request refused because of a hold is not new evidence. Nor is one that
+     * was refused for a planted value which somebody else can have put there. If
+     * the application answers those, they count like any other: the value must
+     * not buy the right to probe. */
+    if (t == NULL || t->zone == NULL || ctx->pass.client_held || ctx->pass.trusted
+        || (ctx->lured && conf->decoy_use == USE_REFUSE) || !client_addr(r, conf, addr))
+    {
         return;
     }
     pool = (ngx_slab_pool_t *) t->zone->shm.addr;
@@ -1247,6 +1297,7 @@ static ngx_int_t
 check_planted(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
 {
     int       n, deliberate = 0;
+    u_char    name[64];
     uint64_t  files[8];
 
     n = (conf->planted && !ctx->pass.credential) ? tf_tx_planted(ctx->pass.tx, files, 8, &deliberate) : 0;
@@ -1260,6 +1311,23 @@ check_planted(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
     set_number(ctx->pass.tx, "decoy_credential", 1);
     ngx_log_error(NGX_LOG_WARN, r->connection->log, 0, "tripfuse: credential from a decoy file used%s",
                   deliberate ? "" : ", perhaps by way of a link");
+    if (deliberate) {
+        ctx->decoy_key.len = tf_tx_planted_name(ctx->pass.tx, name, sizeof(name));
+        ctx->decoy_key.data = ngx_pnalloc(r->pool, ctx->decoy_key.len);
+        if (ctx->decoy_key.data == NULL) {
+            ngx_str_null(&ctx->decoy_key);
+            return engine_failed(r, conf, ctx);
+        }
+        ngx_memcpy(ctx->decoy_key.data, name, ctx->decoy_key.len);
+    }
+    if (conf->decoy_use == USE_WATCH) {
+        /* The value works nowhere, so the application refuses it in its own
+         * words. A page of ours would tell which of two credentials is planted. */
+        if (deliberate && !ctx->pass.trusted) {
+            tracker_watch(r, conf, ctx);
+        }
+        return NGX_DECLINED;
+    }
     if (deliberate && !ctx->pass.trusted) {
         tracker_hold(r, conf, "credential from a decoy file used");
     }
@@ -1350,10 +1418,12 @@ check_client(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
     set_number(ctx->pass.tx, "decoy", ctx->pass.decoy);
 
     if ((ctx->pass.client_held || ctx->pass.decoy) && !ctx->pass.credential) {
-        ctx->reason = ctx->pass.client_held ? REASON_HELD : REASON_DECOY;
+        ctx->reason = (ctx->pass.client_held && !planted) ? REASON_HELD : REASON_DECOY;
     }
-    if (planted && !ctx->pass.client_held) {
-        /* Not held: that would tell the client what the file is for. In
+    if (planted) {
+        /* Not held: that would tell the client what the file is for. And one
+         * that is held may read it: most scanners are held long before they
+         * come to it, and what they take from it is used elsewhere. In
          * detection mode the application answers. */
         ctx->pass.sending = (conf->mode == MODE_ON);
         return NGX_DECLINED;
@@ -1850,7 +1920,7 @@ log_handler(ngx_http_request_t *r)
 
 /* ------------------------------------------------------------- variables */
 
-enum { VAR_ACTION, VAR_RULE, VAR_SCORE, VAR_AGENT, VAR_KIND, VAR_CLAIM, VAR_PQC, VAR_LOG, VAR_EVENT };
+enum { VAR_ACTION, VAR_RULE, VAR_SCORE, VAR_AGENT, VAR_KIND, VAR_CLAIM, VAR_PQC, VAR_LOG, VAR_EVENT, VAR_WATCHED, VAR_DECOY_KEY };
 
 static ngx_str_t
 action(ctx_t *ctx)
@@ -1894,6 +1964,8 @@ event(ngx_http_request_t *r, ctx_t *ctx, ngx_str_t *out)
     e.agent_claim = str(ctx->agent_claim);
     e.status = (int) (r->err_status ? r->err_status : r->headers_out.status);
     e.post_quantum = (int) ctx->pqc - 1;
+    e.watched = ctx->who.watched;
+    e.deliberate = (ctx->decoy_key.len > 0);
     e.fetched_by = ctx->fetched_by;
     e.fetched_n = ctx->fetched_n;
 
@@ -1948,7 +2020,7 @@ variable(ngx_http_request_t *r, ngx_http_variable_value_t *v, uintptr_t data)
         s = action(ctx);
         break;
     case VAR_LOG:
-        s.data = (u_char *) (action(ctx).data[0] == 'p' ? "0" : "1");
+        s.data = (u_char *) (action(ctx).data[0] == 'p' && !ctx->who.watched ? "0" : "1");
         s.len = 1;
         break;
     case VAR_EVENT:
@@ -1988,6 +2060,13 @@ variable(ngx_http_request_t *r, ngx_http_variable_value_t *v, uintptr_t data)
     case VAR_CLAIM:
         s = ctx->agent_claim;
         break;
+    case VAR_WATCHED:
+        s.data = (u_char *) "1";
+        s.len = ctx->who.watched;
+        break;
+    case VAR_DECOY_KEY:
+        s = ctx->decoy_key;
+        break;
     case VAR_PQC:
         if (ctx->pqc) {
             s.data = (u_char *) (ctx->pqc == 2 ? "1" : "0");
@@ -2023,6 +2102,8 @@ add_variables(ngx_conf_t *cf)
         { ngx_string("tripfuse_pqc"), VAR_PQC },
         { ngx_string("tripfuse_log"), VAR_LOG },
         { ngx_string("tripfuse_event"), VAR_EVENT },
+        { ngx_string("tripfuse_watched"), VAR_WATCHED },
+        { ngx_string("tripfuse_decoy_key"), VAR_DECOY_KEY },
     };
 
     for (i = 0; i < sizeof(vars) / sizeof(vars[0]); i++) {
@@ -2049,6 +2130,7 @@ create_conf(ngx_conf_t *cf)
     }
     c->mode = NGX_CONF_UNSET_UINT;
     c->pqc = NGX_CONF_UNSET_UINT;
+    c->decoy_use = NGX_CONF_UNSET_UINT;
     c->fail_open = NGX_CONF_UNSET;
     c->time_limit = NGX_CONF_UNSET_MSEC;
     c->decoys = NGX_CONF_UNSET_PTR;
@@ -2170,6 +2252,7 @@ merge_conf(ngx_conf_t *cf, void *parent, void *child)
 
     ngx_conf_merge_uint_value(conf->mode, prev->mode, MODE_OFF);
     ngx_conf_merge_uint_value(conf->pqc, prev->pqc, PQC_OFF);
+    ngx_conf_merge_uint_value(conf->decoy_use, prev->decoy_use, USE_REFUSE);
     ngx_conf_merge_value(conf->fail_open, prev->fail_open, 0);
     ngx_conf_merge_msec_value(conf->time_limit, prev->time_limit, 250);
     ngx_conf_merge_ptr_value(conf->decoys, prev->decoys, NULL);

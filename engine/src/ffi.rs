@@ -455,6 +455,8 @@ pub struct Event {
     agent_claim: Str,
     status: c_int,
     post_quantum: c_int, // 1 yes, 0 no, -1 unknown
+    watched: c_int,
+    deliberate: c_int, // of a planted value
     fetched_by: *const Fetch,
     fetched_n: usize,
 }
@@ -494,9 +496,12 @@ fn event(e: &Event, tx: Option<&Tx>, hits: usize) -> String {
     if e.post_quantum >= 0 {
         let _ = write!(o, "\"post_quantum\":{},", e.post_quantum != 0);
     }
+    if e.watched != 0 {
+        o.push_str("\"watched\":true,");
+    }
     if let Some(tx) = tx {
         if !tx.used.names.is_empty() {
-            let _ = write!(o, "\"planted\":[\"{}\"],", tx.used.names.join("\",\""));
+            let _ = write!(o, "\"planted\":[\"{}\"],\"deliberate\":{},", tx.used.names.join("\",\""), e.deliberate != 0);
         }
         // Known from before an internal redirect, perhaps, and not seen again.
         if !tx.used.names.is_empty() || e.fetched_n > 0 {
@@ -650,6 +655,20 @@ pub unsafe extern "C" fn tf_tx_planted(t: *mut CTx, files: *mut u64, max: usize,
         }
         n as c_int
     })
+}
+/// Name of the first planted value seen; returns its length, cut to `len`.
+#[no_mangle]
+pub unsafe extern "C" fn tf_tx_planted_name(t: *mut CTx, buf: *mut u8, len: usize) -> usize {
+    let mut n = 0;
+    with(t, |t| {
+        let name = t.tx.used.names.first().map_or("", |s| s);
+        if !buf.is_null() {
+            n = name.len().min(len);
+            std::ptr::copy_nonoverlapping(name.as_ptr(), buf, n);
+        }
+        OK
+    });
+    n
 }
 #[no_mangle]
 pub unsafe extern "C" fn tf_tx_from_elsewhere(t: *mut CTx) -> c_int {

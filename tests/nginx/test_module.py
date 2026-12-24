@@ -1018,6 +1018,56 @@ class DecoyFiles(Base):
         self.assertEqual(used(second["token"]), [("192.0.2.1", "/ops/7f3a/db.yml")])
         self.assertEqual(used(second["password"]), [("192.0.2.1", "/.env"), ("192.0.2.1", "/ops/7f3a/db.yml"), ("192.0.2.2", "/.env")])
 
+    def test_a_held_client_can_still_take_the_bait(self):
+        self.begin(where=self.WHERE.replace("zone=t hold=2s", "zone=t paths=3 errors=3 hold=60s"))
+        for i in range(4):
+            self.as_client("192.0.2.1", f"/missing/{i}")
+        self.assertEqual(self.as_client("192.0.2.1"), "403")
+        key = self.fetch("192.0.2.1")["API_KEY"]
+        self.assertEqual([(e["action"], e["reason"]) for e in self.events()[-2:]], [("blocked", "held"), ("answered", "decoy")])
+        self.assertEqual(self.as_client("192.0.2.1", "/.env?a=attack"), "403")
+        self.assertEqual(self.as_client("192.0.2.1"), "403")
+        self.as_client("192.0.2.9", "/", "-H", f"X-Api-Key: {key}")
+        self.assertEqual([f["client"] for f in self.events()[-1]["fetched_by"]], ["192.0.2.1"])
+
+    WATCH = WHERE + " tripfuse_decoy_use watch;"
+
+    def test_watched_use_looks_like_any_wrong_credential(self):
+        self.begin(where=self.WATCH, rules=BASE + 'SecRule TX:client_watched "@eq 1" "id:54,phase:1,pass,log"\n',
+                   server="location /routed { %s add_header X-Key $tripfuse_decoy_key always; add_header X-Watched $tripfuse_watched always; proxy_pass http://127.0.0.1:%d; }" % (self.WATCH, self.backend.server_port))
+        key = self.fetch("192.0.2.1")["API_KEY"]
+        def answer(ip, path, value):
+            out = self.curl(path, "-i", "-H", f"X-Real-IP: {ip}", "-H", f"X-Api-Key: {value}", code=False)
+            return "".join(l for l in out.splitlines(True) if not l.startswith("Date:"))
+        for path in ("/", "/missing"):
+            self.assertEqual(answer("192.0.2.9", path, key), answer("192.0.2.8", path, "x" * 40))
+        used, after = self.events()[1], (self.as_client("192.0.2.9"), self.events()[-1])
+        self.assertEqual((used["action"], used["reason"], used["deliberate"], used["watched"], used["planted"]), ("detected", "decoy_credential", True, True, ["API_KEY"]))
+        self.assertEqual([f["client"] for f in used["fetched_by"]], ["192.0.2.1"])
+        self.assertEqual((after[0], after[1]["action"], after[1]["watched"], after[1]["rules"]), ("200", "passed", True, [{"id": 54, "in": "TX:client_watched"}]))
+        self.assertNotIn("held", self.log())
+        self.assertRegex(answer("192.0.2.9", "/routed", key), "X-Key: API_KEY\r?\n?.*\n?X-Watched: 1")
+        self.assertNotIn("X-Key", answer("192.0.2.7", "/routed", "x"))
+        # Rules hold for it as for everyone.
+        self.assertEqual(self.as_client("192.0.2.9", "/?a=attack"), "403")
+        time.sleep(3.1)
+        n = len(self.events())
+        self.as_client("192.0.2.9")
+        self.assertEqual(len(self.events()), n)
+
+    def test_somebody_elses_page_does_not_get_a_visitor_watched(self):
+        self.begin(where=self.WATCH.replace("zone=t", "zone=t paths=5 errors=5"))
+        key = self.fetch()["API_KEY"]
+        self.assertEqual(self.as_client("192.0.2.9", f"/?k={key}"), "200")
+        self.assertEqual((self.events()[-1]["deliberate"], self.events()[-1].get("watched")), (False, None))
+        n = len(self.events())
+        self.as_client("192.0.2.9")
+        self.assertEqual(len(self.events()), n)
+        # But the value does not buy the right to probe.
+        for i in range(6):
+            self.as_client("192.0.2.9", f"/missing/{i}?k={key}")
+        self.assertEqual(self.as_client("192.0.2.9"), "403")
+
     def test_every_way_to_send_it_is_noticed(self):
         self.begin()
         key = self.fetch()["DB_PASSWORD"]
@@ -1084,7 +1134,7 @@ class DecoyFiles(Base):
         self.assertEqual(self.as_client("192.0.2.1", "/.env?a=attack"), "403")
         key = self.fetch()["API_KEY"]
         self.assertEqual(self.as_client("192.0.2.9", "/", "-H", f"X-Api-Key: {key}"), "403")
-        self.assertEqual(self.as_client("192.0.2.9", "/.env"), "403")
+        self.assertEqual(self.as_client("192.0.2.9"), "403")
         self.assertEqual(Backend.seen, [])
         self.assertEqual([(e["action"], e["reason"]) for e in self.events()],
                          [("blocked", "rule"), ("answered", "decoy"), ("blocked", "decoy_credential"), ("blocked", "held")])
