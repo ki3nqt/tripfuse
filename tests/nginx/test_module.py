@@ -1101,6 +1101,37 @@ class DecoyFiles(Base):
         self.assertNotIn(b"root", self.body())
         self.assertFalse([p for p, _ in Backend.seen if "etc" in p])
 
+    def test_answers_that_fail_or_do_not_arrive(self):
+        self.HTTP = self.HTTP + " tripfuse_decoy_answer 60 env;"
+        proxy = f"proxy_pass http://127.0.0.1:{self.backend.server_port};"
+        self.begin(where=self.WHERE.replace("hold=2s", "hold=60s") + " error_page 400 @err;", server=f"location @err {{ tripfuse on; tripfuse_rules_file rules.conf; {proxy} }}",
+                   rules=BASE.replace("SecRequestBodyAccess On", "SecRequestBodyAccess Off") + 'SecRule ARGS "@contains passwd" "id:60,phase:1,deny"\n')
+        # A body that nginx rejects must not take the attack to the application.
+        for path in ("/?f=passwd", "/.env"):
+            with socket.create_connection(("127.0.0.1", self.port)) as c:
+                c.sendall(f"GET {path} HTTP/1.1\r\nHost: x\r\nX-Real-IP: 192.0.2.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n".encode())
+                self.assertIn(b" 400 ", c.makefile("rb").readline())
+        self.assertEqual(Backend.seen, [])
+        # Without the body nobody has read it.
+        self.assertEqual(self.as_client("192.0.2.2", "/?f=passwd", "-I"), "200")
+        key = self.fetch("192.0.2.3", "/?f=passwd")["API_KEY"]
+        self.as_client("192.0.2.9", "/", "-H", f"X-Api-Key: {key}")
+        self.assertEqual([f["client"] for f in self.events()[-1]["fetched_by"]], ["192.0.2.3"])
+        self.assertEqual(self.as_client("192.0.2.9", "/.env?f=passwd"), "403")
+
+    def test_the_key_is_the_one_in_the_header(self):
+        self.begin(where=self.WATCH + " add_header X-Key $tripfuse_decoy_key always;")
+        keys = self.fetch()
+        out = self.curl(f"/?x={keys['DB_PASSWORD']}", "-i", "-H", "X-Real-IP: 192.0.2.9", "-H", f"X-Api-Key: {keys['API_KEY']}", code=False)
+        self.assertIn("X-Key: API_KEY", out)
+
+    def test_an_image_on_another_page_does_not_get_its_reader_held(self):
+        self.begin(where=self.WHERE + " tripfuse_decoy /backup.sql;")
+        self.assertEqual(self.as_client("192.0.2.9", "/backup.sql", "-H", "Sec-Fetch-Site: cross-site"), "404")
+        self.assertEqual(self.as_client("192.0.2.9"), "200")
+        self.assertEqual(self.as_client("192.0.2.9", "/backup.sql"), "404")
+        self.assertEqual(self.as_client("192.0.2.9"), "403")
+
     def test_no_answers_to_attacks_in_detection_mode(self):
         self.HTTP = self.HTTP + " tripfuse_decoy_answer 10 env;"
         self.begin(where=self.WHERE.replace("on", "detect", 1))

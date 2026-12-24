@@ -53,6 +53,8 @@ pub struct Used {
     pub files: Vec<u64>,
     /// Sent where a link or form on somebody else's page cannot put it.
     pub deliberate: bool,
+    /// Name of the first value sent in such a place.
+    pub chosen: String,
 }
 
 fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
@@ -221,6 +223,9 @@ impl Decoys {
         }
         if deliberate && self.look(value, used) {
             used.deliberate = true;
+            if let Some(m) = self.search.as_ref().and_then(|s| s.find(value)).filter(|_| used.chosen.is_empty()) {
+                used.chosen = self.values[m.pattern().as_usize()].name.clone();
+            }
         }
     }
 }

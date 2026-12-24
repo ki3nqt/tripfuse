@@ -215,6 +215,13 @@ tripfuse_decoy_answer 100010 /etc/tripfuse/decoys/passwd;
 
 Who asks for `/etc/passwd` gets one, and the scanner reports a weakness that does not exist. If a home directory in it is `/srv/{{HOME:16:hex}}/shop`, the next request of the attack contains a planted value; with `tripfuse_decoy_use watch` and a rule for such paths it can get the next file. The action in the event is `answered`, the reason `rule`. Only `GET` and `HEAD` get such an answer. Verified agents, clients on the allow list, held clients and browsers sent by another site are refused as before.
 
+Keep it to the places where a file could plausibly come out. An answer to every path of the site, also those that do not exist, looks like what it is:
+
+```
+SecRule REQUEST_FILENAME "@streq /download" "id:100010,phase:1,deny,status:403,chain"
+  SecRule ARGS:file "@rx etc/+passwd" "t:none,t:urlDecodeUni"
+```
+
 Use it only with rules that no real user ever triggers, never with the rules of the CRS that add up a score: a customer would get a strange file instead of an error. Think of others who scan your site, such as an auditor or a rating service. They will report the weakness too, so put them on the allow list.
 
 **Let one file lead to the next.** Mention the path of a second decoy in the first, a path that nobody would guess. Scanners that try a list of names stop at the first file; an event for the second path means that somebody read the first and followed it. Each step should cost an attacker who works with a language model time and tokens, also with many sessions in parallel, and costs the server as much as a small static file. A placeholder with the same name, length and kind has the same value in every file, so the files do not contradict each other.

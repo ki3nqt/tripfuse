@@ -1347,6 +1347,7 @@ static ngx_int_t
 serve_decoy(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
 {
     tf_file                   f;
+    ngx_int_t                 rc;
     ngx_http_complex_value_t  cv;
 
     if (!tf_decoys_find(conf->planted, str(r->uri), &f)) {
@@ -1355,6 +1356,11 @@ serve_decoy(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
     if (!(r->method & (NGX_HTTP_GET|NGX_HTTP_HEAD))) {
         ctx->blocked = 1;
         return NGX_HTTP_NOT_ALLOWED;
+    }
+    rc = ngx_http_discard_request_body(r);
+    if (rc != NGX_OK) {
+        ctx->blocked = 1;
+        return rc;
     }
     ctx->answered = 1;
     if (r->method == NGX_HTTP_GET && tf_tx_from_elsewhere(ctx->pass.tx) == 0) {
@@ -1387,12 +1393,13 @@ answer_attack(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx, ngx_int_t rc)
     tf_str                    s;
     tf_file                   f;
     uint32_t                  id;
+    ngx_int_t                 bad;
     ngx_table_elt_t          *h;
     ngx_http_complex_value_t  cv;
     static ngx_str_t          type = ngx_string("text/plain");
 
     if (rc < NGX_HTTP_BAD_REQUEST || rc == NGX_HTTP_CLOSE || conf->planted == NULL || !ctx->blocked || ctx->reason != REASON_RULE
-        || ctx->redirect.len || !(r->method & (NGX_HTTP_GET|NGX_HTTP_HEAD)) || ctx->pass.trusted || ctx->who.verified
+        || ctx->redirect.len || !(r->method & (NGX_HTTP_GET|NGX_HTTP_HEAD)) || ctx->pass.trusted || ctx->who.verified || ctx->pass.client_held
         || tf_tx_from_elsewhere(ctx->pass.tx) != 0)
     {
         return rc;
@@ -1410,6 +1417,11 @@ answer_attack(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx, ngx_int_t rc)
         }
     }
 
+    /* A body that is not valid ends the request here, still as a refused one. */
+    bad = ngx_http_discard_request_body(r);
+    if (bad != NGX_OK) {
+        return bad;
+    }
     h = ngx_list_push(&r->headers_out.headers);
     if (h == NULL) {
         return rc;
@@ -1421,7 +1433,9 @@ answer_attack(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx, ngx_int_t rc)
 
     ctx->blocked = 0;
     ctx->answered = 1;
-    fetch_add(r, conf->tracker, f.id);
+    if (r->method == NGX_HTTP_GET) {
+        fetch_add(r, conf->tracker, f.id);
+    }
     ngx_log_error(NGX_LOG_WARN, r->connection->log, 0, "tripfuse: decoy sent in answer to an attack");
 
     ngx_memzero(&cv, sizeof(cv));
@@ -1486,7 +1500,8 @@ check_client(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
         ctx->pass.sending = (conf->mode == MODE_ON);
         return NGX_DECLINED;
     }
-    if (ctx->pass.decoy && !ctx->pass.client_held && !ctx->pass.trusted) {
+    if (ctx->pass.decoy && !ctx->pass.client_held && !ctx->pass.trusted && tf_tx_from_elsewhere(ctx->pass.tx) == 0) {
+        /* Not for an image on somebody else's page. */
         tracker_hold(r, conf, "decoy touched");
     }
     if (conf->mode == MODE_ON && (ctx->pass.client_held || ctx->pass.decoy)) {
@@ -2756,7 +2771,7 @@ metrics_handler(ngx_http_request_t *r)
     for (a = 0; a < ACTIONS; a++) {
         for (i = 0; i < REASONS; i++) {
             /* Those that can occur are there from the start, or the first one would not show as a change. */
-            if (m->requests[a][i] || (a == PASSED ? i == NO_REASON : a == ANSWERED ? i == REASON_DECOY : i != NO_REASON)) {
+            if (m->requests[a][i] || (a == PASSED ? i == NO_REASON : a == ANSWERED ? (i == REASON_DECOY || i == REASON_RULE) : i != NO_REASON)) {
                 p = ngx_slprintf(p, last, "tripfuse_requests_total{action=\"%V\",reason=\"%V\"} %uA\n",
                                  &actions[a], &reasons[i], m->requests[a][i]);
             }

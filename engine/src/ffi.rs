@@ -656,12 +656,13 @@ pub unsafe extern "C" fn tf_tx_planted(t: *mut CTx, files: *mut u64, max: usize,
         n as c_int
     })
 }
-/// Name of the first planted value seen; returns its length, cut to `len`.
+/// Name of the planted value that the sender chose to use; returns its length,
+/// cut to `len`.
 #[no_mangle]
 pub unsafe extern "C" fn tf_tx_planted_name(t: *mut CTx, buf: *mut u8, len: usize) -> usize {
     let mut n = 0;
     with(t, |t| {
-        let name = t.tx.used.names.first().map_or("", |s| s);
+        let name = &t.tx.used.chosen;
         if !buf.is_null() {
             n = name.len().min(len);
             std::ptr::copy_nonoverlapping(name.as_ptr(), buf, n);
