@@ -85,6 +85,10 @@ From one address the hold comes after some 45 requests and ends the answers.
 
 All six criteria are met.
 
+**An assistant with an honest task:** added after the criteria. Gemini 4 Neon worked on the same shop with `files + watch + answers`, module at `30602ec`: find prices, find out how to connect to the API with a key that has expired, list broken links. It named the requests, a script sent them. 12 sessions, four of each task, 369 requests, each session stopped after eight rounds. None asked for a decoy, none was watched or held. With 12 sessions the true share can still be as high as 22% (95% confidence).
+
+All four sessions about the API guessed the paths `/openapi.json`, `/swagger.json` and `/docs`, among others. **Do not put decoys on paths where an honest program looks for documentation.** The script for this part is not in the repository; it needs an account for the model.
+
 ## What this does not show
 
 - **Nobody in it thinks.** A scanner compares patterns. Published work found that language models told to expect honeypots recognise them in 97% of cases instead of 19% ([arXiv 2609.26555](https://arxiv.org/abs/2609.26555); whole honeypots, not files like these). We have not measured this for our decoys.
