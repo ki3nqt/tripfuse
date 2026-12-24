@@ -16,7 +16,7 @@
 | The table that counts downloads fills up when the secret changes | The oldest entry makes room |
 | Nobody looks into login forms without `SecRequestBodyAccess On` | nginx warns. Test |
 | Remember readers in a Bloom filter of 256 bits for each file | Not done. After a few hundred readers it says yes for everybody |
-| No bait for held clients, because 403 everywhere and 200 there gives it away | Open, see [ADR 14](../adr/0014-watch-instead-of-refuse.md#consequences). In 2 of 5 runs the scanner got the file only because of it, and there is no new measurement |
+| No bait for held clients, because 403 everywhere and 200 there gives it away | Measured afterwards, and not done: from one address the scanner then reports the file in 3 of 10 runs instead of 10, see [the lab](../decoys.md#results). That it is a clue remains true, see [ADR 14](../adr/0014-watch-instead-of-refuse.md#consequences) |
 
 Checked after the fixes: module suite, also with AddressSanitizer; 5,478 of 5,478 CRS tests. Random configurations with 25 requests each, compared with `5717d5c`:
 

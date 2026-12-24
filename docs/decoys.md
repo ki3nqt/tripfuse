@@ -61,6 +61,15 @@ This is not how long the scan stays unnoticed. In 12 later runs (module at `eb77
 
 Five runs are too few to put a number on the difference to `before`. The cause is plain, though: in the other two, the hold came first.
 
+**Is the bait for held clients worth it?** A held client gets 403 everywhere and 200 for the decoy file, and two requests show that. The module at `0ab6f58` against the same one with 403 there too, `files + watch`, `--use login`, ten runs of each. Written before the runs: the bait stays if, from one address, the scanner reports the file in at least three more of ten runs with it.
+
+| Runs in which the scanner reports the file | One address | 200 addresses |
+|---|---:|---:|
+| Held clients can read it | 10 of 10 | 10 of 10 |
+| They cannot | 3 of 10 | 10 of 10 |
+
+So it stays. It matters for scanners that keep their address; whether the clue warns a person is not measured. This also settles what the five runs above left open.
+
 The scanner reports two weaknesses of high severity, both for `/.env`. It never asked for the second file, whose path is only in the first, so nothing here shows that a trail of files works.
 
 **What happens when the credentials are used?** Two values in each run, 10 runs of each defence:

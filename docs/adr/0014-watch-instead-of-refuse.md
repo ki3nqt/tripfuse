@@ -56,6 +56,6 @@ The advantage of `watch` was measured with a script of ours, not with real attac
 
 - A scanner that is not hostile reports weaknesses that do not exist, unless it is on the allow list.
 
-- **Open:** a held client gets 403 everywhere and 200 for the decoy file. Two requests show it. A scanner does not compare, but a person or a language model that expects decoys can. Whether the bait for held clients is worth this has to be decided by a run with an attacker that thinks, warned and not warned.
+- **Open:** a held client gets 403 everywhere and 200 for the decoy file. Two requests show it. A scanner does not compare, but a person or a language model that expects decoys can. The bait stays, because without it a scanner from one address finds the file in 3 of 10 runs instead of 10 ([the lab](../decoys.md#results)). What the clue costs with an attacker that thinks is not measured.
 - Requests of a watched client are all logged. Many people behind one address can make that much.
 - [The lab](../decoys.md) compares the two.
