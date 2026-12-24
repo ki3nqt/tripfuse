@@ -10,7 +10,7 @@
 Two measurements against the module as it was:
 
 - A wrong API key got the 401 of the application, a planted one the 403 page of nginx, and after that every request got 403. Two requests are enough to tell which credential is planted.
-- A public scanner that came from one address was held after some 30 requests, before it asked for the decoy file. The hold hid the bait from the clients it was made for.
+- A public scanner that came from one address was held after some 30 requests, in 2 of 5 runs before it asked for the decoy file. Then the hold hid the bait from the client it was made for.
 
 ## Options for a planted credential that comes back
 
@@ -35,6 +35,6 @@ Two measurements against the module as it was:
 
 - A scanner that is not hostile reports weaknesses that do not exist, unless it is on the allow list.
 
-- A person who is held and sees that one path still answers can guess what the file is. We accept that: a program does not look, and holds end or are avoided by another address.
+- **Open:** a held client gets 403 everywhere and 200 for the decoy file. Two requests show it. A scanner does not compare, but a person or a language model that expects decoys can. Whether the bait for held clients is worth this has to be decided by a run with an attacker that thinks, warned and not warned.
 - Requests of a watched client are all logged. Many people behind one address can make that much.
 - [The lab](../decoys.md) compares the two.

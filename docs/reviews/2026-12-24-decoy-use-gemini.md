@@ -25,6 +25,14 @@
 | 4 | Medium | `HEAD` counted as having read the file; held clients got answers to attacks on the path of a decoy file | Fixed, test |
 | 5 | Low | The metric for answered attacks was not there from the start | Fixed |
 
+## Runs by the author
+
+- The module at `6dbf19f` and at `203b644` on 2,406 random configurations with 25 requests each, without the new field `deliberate` and the new metric: 222 differ. In the 126 of them with another answer, the first such request was refused with 403 before: held clients now get to the decoy file. In the rest only the log or the counters differ; those looked at give the reason `decoy` instead of `held`.
+- Requests per second with the CRS, before and after: between 2.9% less and 4.2% more, which is noise on this machine.
+- Module tests, also with AddressSanitizer; CRS through nginx, 5,478 of 5,478.
+
+A second reviewer, the advisor model of the author, read the results and objected to three claims: that decoys give the first sign of a scan, that a scanner is usually held before it comes to the file, and that a foreign `Referer` was refused. All three were wrong and are corrected.
+
 ## The experiment
 
 The reviewer's objections, all accepted and written into [the results](../decoys.md):

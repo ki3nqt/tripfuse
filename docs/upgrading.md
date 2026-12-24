@@ -4,6 +4,7 @@
 
 - **Restart nginx, do not only reload it.** The tracker zone has a new layout, and a reload keeps the old memory.
 - A held client gets the files of `tripfuse_decoy_file`. Before, it got 403 there like everywhere.
+- A request for a `tripfuse_decoy` path that a browser marks as sent by another site gets 404 as before, but no longer a hold.
 - Events with `planted` also have `deliberate`. The rest only changes with `tripfuse_decoy_use watch`.
 - If you call the C interface yourself: `tf_event` has two more numbers.
 

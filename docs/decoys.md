@@ -12,7 +12,7 @@ An experiment with a scanner that we did not write. It answers whether a decoy f
 
 | Defence | |
 |---|---|
-| `rules` | CRS at its defaults |
+| `rules` | CRS at its defaults, and one rule of ours against requests for `/etc/passwd`. All defences have both |
 | `rules and tracker` | and `tripfuse_tracker` at its defaults |
 | `404 decoys` | and four paths in `tripfuse_decoy` |
 | `files + refuse` | instead, two decoy files, the first mentions the second |
@@ -41,7 +41,7 @@ Answers to attacks are worth having if
 
 2026-12-24, nginx 1.30.9, CRS 4.32.0, module at `ab47306`, five runs of each. A range is the lowest and the highest run.
 
-**Is the scan noticed?** Requests until the first client touches a decoy or is held:
+**When is a client singled out?** Requests before one touches a decoy or is held:
 
 | | From one address | From 200 addresses |
 |---|---:|---:|
@@ -49,7 +49,7 @@ Answers to attacks are worth having if
 | `404 decoys` | 0 to 31 | 8 to 145 |
 | `files + refuse` | 30 to 33 | 32 to 271 |
 
-A scan from one address needs no decoys: the tracker finds it as fast. When the scan is spread, the tracker is blind for three quarters of it, and decoys are not. The rules refuse more than half of the requests in either case.
+This is not how long the scan stays unnoticed. In 12 later runs (module at `203b644`) a rule matched one of the first seven requests, whatever the defence, and the rules alone refuse more than half of the scan. A rule says that somebody attacks; a decoy says that somebody took this file. From one address the tracker is as fast as a decoy.
 
 **Is the file found and believed?**
 
@@ -59,7 +59,9 @@ A scan from one address needs no decoys: the tracker finds it as fast. When the 
 | `files + refuse` | 5 of 5 | 5 of 5 |
 | `files + watch` | 5 of 5 | 5 of 5 |
 
-The scanner reports two weaknesses of high severity, both for `/.env`. It never asked for the second file, whose path is only in the first.
+Five runs are too few to put a number on the difference to `before`. The cause is plain, though: in the other two, the hold came first.
+
+The scanner reports two weaknesses of high severity, both for `/.env`. It never asked for the second file, whose path is only in the first, so nothing here shows that a trail of files works.
 
 **What happens when the credentials are used?** Two values in each run, 10 runs of each defence:
 
@@ -85,7 +87,7 @@ From one address the hold comes after some 45 requests and ends the answers.
 
 All six criteria are met.
 
-**An assistant with an honest task:** added after the criteria. Gemini 4 Neon worked on the same shop with `files + watch + answers`, module at `30602ec`: find prices, find out how to connect to the API with a key that has expired, list broken links. It named the requests, a script sent them. 12 sessions, four of each task, 369 requests, each session stopped after eight rounds. None asked for a decoy, none was watched or held. With 12 sessions the true share can still be as high as 22% (95% confidence).
+**An assistant with an honest task:** added after the criteria. Gemini 4 Neon worked on the same shop with `files + watch + answers`, module at `30602ec`: find prices, find out how to connect to the API with a key that has expired, list broken links. It named the requests, a script sent them. 12 sessions, four of each task, 369 requests, each session stopped after eight rounds. None asked for a decoy, none was watched or held. No session had finished its task by then, and the four of each task did nearly the same, so this is a first look and not a rate.
 
 All four sessions about the API guessed the paths `/openapi.json`, `/swagger.json` and `/docs`, among others. **Do not put decoys on paths where an honest program looks for documentation.** The script for this part is not in the repository; it needs an account for the model.
 

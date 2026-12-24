@@ -179,7 +179,7 @@ tripfuse_decoy_file   /.env             /etc/tripfuse/decoys/env;
 tripfuse_decoy_file   /old/deploy.yml   /etc/tripfuse/decoys/deploy.yml;
 ```
 
-In a file, `{{DB_PASSWORD:24}}` becomes 24 letters and digits. `{{NAME:LENGTH:KIND}}` also knows the kinds `hex` and `base32` (capitals and 2 to 7). The values are the same for every client and differ between installations. Nothing happens to a client that reads the file, and one that is held can read it too: a scanner is usually held before it comes to the file. A request that contains one of the values, anywhere the rules look or in Basic credentials, is refused, and the event says which value it was and who had downloaded it:
+In a file, `{{DB_PASSWORD:24}}` becomes 24 letters and digits. `{{NAME:LENGTH:KIND}}` also knows the kinds `hex` and `base32` (capitals and 2 to 7). The values are the same for every client and differ between installations. Nothing happens to a client that reads the file, and one that is held can read it too: a scanner is often held before it comes to the file. A request that contains one of the values, anywhere the rules look or in Basic credentials, is refused, and the event says which value it was and who had downloaded it:
 
 ```json
 {"client":"203.0.113.9","path":"/api","status":403,"action":"blocked","reason":"decoy_credential","planted":["DB_PASSWORD"],"deliberate":true,"fetched_by":[{"client":"192.0.2.1","path":"/.env","seconds_ago":840}]}
@@ -202,7 +202,7 @@ map $tripfuse_decoy_key $app { default shop; API_KEY shop_copy; }   # both are u
 location / { tripfuse_decoy_use watch; proxy_pass http://$app; }
 ```
 
-Against a public scanner that uses 200 addresses, a decoy path or file gave the first sign after 8 to 271 requests, the count of behaviour alone after 3,320 or more. With `watch`, no planted value could be told from a wrong one. [docs/decoys.md](docs/decoys.md) has the method, and what it does not show. The reasons are in [ADR 14](docs/adr/0014-watch-instead-of-refuse.md).
+Decoys are not the first to notice a scan: the CRS objects to one of its first requests. What they add is to say who read the file and that its content is being used, also from an address that never scanned. In tests with a public scanner every use was noticed and named a reader, and with `watch` no planted value could be told from a wrong one. [docs/decoys.md](docs/decoys.md) has the method, and what it does not show. The reasons are in [ADR 14](docs/adr/0014-watch-instead-of-refuse.md).
 
 **An attack that seems to succeed.** A decoy beside the path of an attacker is easily missed. This one lies on it:
 
@@ -213,7 +213,7 @@ SecRule ARGS|REQUEST_URI_RAW "@rx etc/+passwd" "id:100010,phase:1,deny,status:40
 tripfuse_decoy_answer 100010 /etc/tripfuse/decoys/passwd;
 ```
 
-Who asks for `/etc/passwd` gets one, and the scanner reports a weakness that does not exist. If a home directory in it is `/srv/{{HOME:16:hex}}/shop`, the next request of the attack contains a planted value; with `tripfuse_decoy_use watch` and a rule for such paths it can get the next file. The action in the event is `answered`, the reason `rule`. Only `GET` and `HEAD` get such an answer. Verified agents, clients on the allow list, held clients and browsers sent by another site are refused as before.
+Who asks for `/etc/passwd` gets one, and the scanner reports a weakness that does not exist. If a home directory in it is `/srv/{{HOME:16:hex}}/shop`, the next request of the attack contains a planted value; with `tripfuse_decoy_use watch` and a rule for such paths it can get the next file. The action in the event is `answered`, the reason `rule`. Only `GET` and `HEAD` get such an answer. Verified agents, clients on the allow list, held clients and requests that a browser marks as coming from another site (`Sec-Fetch-Site`, `Origin` or `Referer`) are refused as before.
 
 Keep it to the places where a file could plausibly come out. An answer to every path of the site, also those that do not exist, looks like what it is:
 
