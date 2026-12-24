@@ -214,7 +214,14 @@ impl Tx {
     /// Processor time for all phases together. When it is used up, a request is
     /// refused: what was not examined must not pass as harmless.
     pub fn limit_time(&mut self, limit: std::time::Duration) {
-        self.budget = Budget::new(limit);
+        self.budget.limit(limit);
+    }
+    /// Nanoseconds. For a transaction that goes on where this one ends.
+    pub fn time_spent(&self) -> u64 {
+        self.budget.spent()
+    }
+    pub fn add_time(&mut self, nanoseconds: u64) {
+        self.budget.add(nanoseconds);
     }
     pub fn out_of_time(&self) -> bool {
         self.budget.over
@@ -359,7 +366,9 @@ impl Tx {
     /// `overflow`: the body was longer than the limit and `data` is only its start.
     pub fn request_body(&mut self, data: &[u8], overflow: bool) {
         self.budget.take(data.len());
-        self.parse_body(data, overflow);
+        if !self.budget.over {
+            self.parse_body(data, overflow);
+        }
         self.budget.take(data.len());
         self.budget.pause();
     }
@@ -461,7 +470,7 @@ impl Tx {
     }
 
     pub fn wants_response_body(&self) -> bool {
-        self.resp_access && self.mode != Mode::Off && !self.allow_all
+        self.resp_access && self.mode != Mode::Off && !self.allow_all && !self.budget.over
             && self.rules.cfg.resp_mime.iter().any(|m| self.resp_type.split(|b| *b == b';').next()
                 .is_some_and(|t| transform::trim(t, true, true) == m.as_bytes()))
     }
@@ -575,6 +584,7 @@ impl Tx {
 
     /// Union, over every value a group of rules looks at, of the rules it could
     /// match. Exclusions are ignored here, which only errs towards running a rule.
+    /// Incomplete, and not kept, when the time is up.
     fn group_bits(&mut self, group: usize) -> Rc<[u64]> {
         if let Some(b) = self.groups.get(&group) {
             return b.clone();
@@ -589,6 +599,9 @@ impl Tx {
                 if !self.unions.contains_key(&key) {
                     let mut whole = vec![0u64; words];
                     for n in 0..self.vars[key.0].len() {
+                        if self.budget.over {
+                            return union.into();
+                        }
                         let text = self.vals[self.vars[key.0][n] as usize].text;
                         self.add_bits(&mut whole, text, g.chain_id);
                     }
@@ -599,7 +612,11 @@ impl Tx {
                 }
             } else {
                 for n in 0..self.vars[t.var as usize].len() {
+                    if self.budget.over {
+                        return union.into();
+                    }
                     let v = &self.vals[self.vars[t.var as usize][n] as usize];
+                    self.budget.take(v.key.len());
                     if t.sel.matches(&v.key) {
                         let text = v.text;
                         self.add_bits(&mut union, text, g.chain_id);
@@ -824,6 +841,7 @@ impl Tx {
                 }
                 let id = self.vars[t.var as usize][n];
                 let key = self.vals[id as usize].key.clone();
+                self.budget.take(key.len());
                 if !t.sel.matches(&key) || self.is_excluded(&link.targets, Some(rule.id), t.var, &key) {
                     continue;
                 }
@@ -838,6 +856,9 @@ impl Tx {
                 let text = self.vals[id as usize].text;
                 if link.multi {
                     for stage in self.all_stages(text, link.chain_id).iter() {
+                        if self.budget.over {
+                            return false;
+                        }
                         if let Some(bit) = link.bit {
                             if self.scan(*stage)[bit / 64] >> (bit % 64) & 1 == 0 {
                                 continue;
@@ -869,6 +890,10 @@ impl Tx {
             }
         }
         for (name, raw) in dynamic {
+            self.budget.take(raw.len());
+            if self.budget.over {
+                return false;
+            }
             let raw: Bytes = raw.into();
             let all = stages(&raw, &link.transforms);
             let from = if link.multi { 0 } else { all.len() - 1 };
@@ -941,6 +966,9 @@ impl Tx {
     }
 
     /// Runs one phase (1 to 5). Returns true if the request must be stopped.
+    /// If the time runs out in the last rule of a phase, that phase refuses the
+    /// request although nothing was left out: the next one could not run, and by
+    /// then the application may have acted on the request.
     pub fn run(&mut self, phase: usize) -> bool {
         let stop = !self.budget.over && self.run_rules(phase);
         self.budget.pause();
@@ -976,7 +1004,11 @@ impl Tx {
             let _timer = Timer(std::time::Instant::now(), rule.id, self.trace.clone());
             // Cheapest test first: can any value contain what this rule needs?
             if let Some(bit) = rule.links[0].bit {
-                if self.group_bits(rule.links[0].group)[bit / 64] >> (bit % 64) & 1 == 0 {
+                let possible = self.group_bits(rule.links[0].group)[bit / 64] >> (bit % 64) & 1 == 1;
+                if self.budget.over {
+                    break;
+                }
+                if !possible {
                     continue;
                 }
             }

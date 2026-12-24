@@ -6,14 +6,18 @@
 //! because the worker had to wait for its turn.
 
 /// Reading the clock takes about as long as examining 200 bytes, so it is read
-/// once per this many bytes. Small requests never get there.
+/// once per this many bytes. Small requests never get there. What passes before
+/// the first reading is not counted: with CRS 4 that is less than 1 ms.
 const BYTES_PER_READING: usize = 16 * 1024;
 /// For the work around each examined text, so that many tiny ones count too.
 const BYTES_PER_TEXT: usize = 64;
 
+use std::time::Duration;
+
 #[derive(Default)]
 pub struct Budget {
-    /// Nanoseconds, 0 for no limit.
+    /// Nanoseconds, 0 for no limit. The time is counted all the same, for the
+    /// transaction that may come after this one.
     limit: u64,
     spent: u64,
     since: Option<u64>,
@@ -30,8 +34,21 @@ fn thread_time() -> u64 {
 }
 
 impl Budget {
-    pub fn new(limit: std::time::Duration) -> Budget {
-        Budget { limit: limit.as_nanos().try_into().unwrap_or(u64::MAX), ..Budget::default() }
+    /// The time that is already spent still counts. Nothing resets `over`: what
+    /// was cut short has not been made up for.
+    pub fn limit(&mut self, limit: Duration) {
+        self.limit = limit.as_nanos().try_into().unwrap_or(u64::MAX);
+        self.add(0);
+    }
+
+    /// Time that this request took elsewhere.
+    pub fn add(&mut self, nanoseconds: u64) {
+        self.spent = self.spent.saturating_add(nanoseconds);
+        self.over |= self.limit > 0 && self.spent > self.limit;
+    }
+
+    pub fn spent(&self) -> u64 {
+        self.spent
     }
 
     /// `bytes` are about to be examined.
@@ -46,13 +63,9 @@ impl Budget {
     #[cold]
     fn read(&mut self) {
         self.bytes = 0;
-        if self.limit == 0 {
-            return;
-        }
         let now = thread_time();
         if let Some(since) = self.since {
-            self.spent += now.saturating_sub(since);
-            self.over |= self.spent > self.limit;
+            self.add(now.saturating_sub(since));
         }
         self.since = Some(now);
     }
@@ -69,7 +82,12 @@ impl Budget {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+
+    fn limited(ms: u64) -> Budget {
+        let mut b = Budget::default();
+        b.limit(Duration::from_millis(ms));
+        b
+    }
 
     fn work(b: &mut Budget) {
         let until = thread_time() + 5_000_000;
@@ -80,7 +98,7 @@ mod tests {
 
     #[test]
     fn counts_work_but_not_waiting() {
-        let mut b = Budget::new(Duration::from_millis(3));
+        let mut b = limited(3);
         b.take(BYTES_PER_READING);
         std::thread::sleep(Duration::from_millis(20));
         b.take(BYTES_PER_READING);
@@ -88,12 +106,28 @@ mod tests {
         assert!(!b.over);
         work(&mut b);
         assert!(b.over);
-        let (mut free, mut paused) = (Budget::default(), Budget::new(Duration::from_millis(3)));
+        let (mut free, mut paused) = (Budget::default(), limited(3));
         work(&mut free);
         paused.take(BYTES_PER_READING);
         paused.pause();
         work(&mut Budget::default());
         paused.take(BYTES_PER_READING);
         assert!(!free.over && !paused.over);
+    }
+
+    #[test]
+    fn a_new_limit_does_not_forgive() {
+        let mut b = limited(50);
+        work(&mut b);
+        b.pause();
+        assert!(!b.over && b.spent() >= 4_000_000);
+        let mut next = Budget::default();
+        next.add(b.spent());
+        next.limit(Duration::from_millis(50));
+        assert!(!next.over);
+        next.limit(Duration::from_millis(1));
+        assert!(next.over);
+        next.limit(Duration::ZERO);
+        assert!(next.over);
     }
 }

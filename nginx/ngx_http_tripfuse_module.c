@@ -107,6 +107,7 @@ typedef struct {
     unsigned      answered:1;    /* with one */
     unsigned      credential:1;  /* a planted value was seen */
     unsigned      lured:1;       /* perhaps sent by way of a link */
+    unsigned      late:1;        /* the time was up, and the log says so */
     unsigned      trusted:1;     /* on the allow list: never held */
     unsigned      client_held:1;
     unsigned      pqc_log:1;
@@ -680,8 +681,11 @@ run_phase(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx, int phase)
     int  rc = tf_tx_phase(ctx->tx, phase);
 
     if (tf_tx_out_of_time(ctx->tx) == 1) {
-        ngx_log_error(NGX_LOG_WARN, r->connection->log, 0, "tripfuse: inspection took longer than %M ms, request %s",
-                      conf->time_limit, rc == TF_STOP ? "refused" : "passed on without the rest of it");
+        if (!ctx->late) {
+            ctx->late = 1;
+            ngx_log_error(NGX_LOG_WARN, r->connection->log, 0, "tripfuse: inspection took longer than %M ms, request %s",
+                          conf->time_limit, rc == TF_STOP ? "refused" : "passed on without the rest of it");
+        }
         if (ctx->reason == NO_REASON) {
             ctx->reason = REASON_TIME;
         }
@@ -847,7 +851,7 @@ start(ngx_http_request_t *r, loc_conf_t *conf, ctx_t **out)
     ctx_t               *ctx;
     tf_str               s;
     ngx_int_t            n;
-    ngx_str_t            scheme, host, uri = r->unparsed_uri;
+    ngx_str_t            scheme, host, line = r->request_line, uri = r->unparsed_uri;
     tf_file              file;
     ngx_uint_t           i;
     ngx_list_part_t     *part;
@@ -866,7 +870,6 @@ start(ngx_http_request_t *r, loc_conf_t *conf, ctx_t **out)
         return NGX_ERROR;
     }
 
-    tf_tx_limit_time(ctx->tx, conf->time_limit);
     if (conf->planted) {
         tf_tx_watch(ctx->tx, conf->planted);
     }
@@ -887,9 +890,15 @@ start(ngx_http_request_t *r, loc_conf_t *conf, ctx_t **out)
             return NGX_ERROR;
         }
         ngx_sprintf(uri.data, r->args.len ? "/?%V" : "/", &r->args);
+        line.data = ngx_pnalloc(r->pool, r->method_name.len + uri.len + r->http_protocol.len + 2);
+        if (line.data == NULL) {
+            return NGX_ERROR;
+        }
+        line.len = ngx_sprintf(line.data, r->http_protocol.len ? "%V %V %V" : "%V %V",
+                               &r->method_name, &uri, &r->http_protocol) - line.data;
     }
-    tf_tx_request_line(ctx->tx, str(r->method_name), str(uri), str(r->http_protocol),
-                       str(r->request_line));
+    tf_tx_request_line(ctx->tx, str(r->method_name), str(uri), str(r->http_protocol), str(line));
+    tf_tx_signed_uri(ctx->tx, str(r->unparsed_uri));
 
     part = &r->headers_in.headers.part;
     h = part->elts;
@@ -1135,6 +1144,9 @@ inspect(ngx_http_request_t *r)
     size_t                     limit;
     tf_str                     body;
     uint32_t                   earlier = 0;
+    uint64_t                   spent = 0;
+    tf_fetch                  *fetched_by = NULL;
+    ngx_uint_t                 fetched_n = 0;
     ngx_int_t                  rc;
     loc_conf_t                *conf;
     ngx_http_core_loc_conf_t  *clcf;
@@ -1194,7 +1206,10 @@ inspect(ngx_http_request_t *r)
         pqc_log = ctx->pqc_log;
         verified = ctx->verified;
         agent = ctx->agent;
+        fetched_by = ctx->fetched_by;
+        fetched_n = ctx->fetched_n;
         write_log(r, ctx);
+        spent = tf_tx_time_spent(ctx->tx);
         ctx_cleanup(ctx);
         ctx = NULL;
     }
@@ -1206,6 +1221,10 @@ inspect(ngx_http_request_t *r)
         ctx->earlier = earlier;
         ctx->counted = counted;
         ctx->pqc_log = pqc_log;
+        ctx->fetched_by = fetched_by;
+        ctx->fetched_n = fetched_n;
+        tf_tx_add_time(ctx->tx, spent);
+        tf_tx_limit_time(ctx->tx, conf->time_limit);
         if (verified && !ctx->verified) {
             ctx->verified = 1;
             ctx->agent = agent;

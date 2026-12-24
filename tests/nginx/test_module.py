@@ -475,10 +475,11 @@ class Agents(Base):
         self.keyid = b64(hashlib.sha256(f'{{"crv":"Ed25519","kty":"OKP","x":"{x}"}}'.encode()).digest())
         (self.dir / "agents.json").write_text(json.dumps({"agents": [{"url": "https://agent.test", "keys": [{"kty": "OKP", "crv": "Ed25519", "x": x}]}]}))
 
-    def signed(self, host="shop.test"):
+    def signed(self, host="shop.test", path=None):
         now = int(time.time())
-        params = f'("@authority" "signature-agent";key="s");created={now};expires={now + 60};keyid="{self.keyid}";alg="ed25519";tag="web-bot-auth"'
-        base = f'"@authority": {host}\n"signature-agent";key="s": "https://agent.test"\n"@signature-params": {params}'
+        covered, line = ('"@path" ', f'"@path": {path}\n') if path else ("", "")
+        params = f'({covered}"@authority" "signature-agent";key="s");created={now};expires={now + 60};keyid="{self.keyid}";alg="ed25519";tag="web-bot-auth"'
+        base = line + f'"@authority": {host}\n"signature-agent";key="s": "https://agent.test"\n"@signature-params": {params}'
         (self.dir / "m").write_text(base)
         sig = subprocess.run([OPENSSL, "pkeyutl", "-sign", "-rawin", "-inkey", self.dir / "key.pem", "-in", self.dir / "m"], capture_output=True, check=True).stdout
         return ["-H", f"Host: {host}", "-H", 'Signature-Agent: s="https://agent.test"', "-H", f"Signature-Input: s={params}",
@@ -528,6 +529,15 @@ SecRule TX:agent_id "@streq https://agent.test" "id:41,phase:1,pass,nolog,setvar
         for i in range(40):
             self.assertIn(self.curl(f"/missing{i}", *good), ("404",))
         self.assertEqual(self.curl("/", *good), "200")
+
+    def test_signature_that_covers_the_path_of_a_decoy_file(self):
+        (self.dir / "secret").write_text("s" * 40)
+        (self.dir / "env").write_text("K={{K:20}}")
+        self.start(http="tripfuse_decoy_secret secret; tripfuse_decoy_file /.env env;", location="tripfuse on; tripfuse_rules_file rules.conf; tripfuse_agents agents.json;",
+                   rules=BASE + 'SecRule TX:agent "@streq invalid" "id:41,phase:1,deny,status:401"\nSecRule REQUEST_LINE|REQUEST_URI|REQUEST_FILENAME "@contains .env" "id:42,phase:1,deny,status:402"\n')
+        self.assertEqual(self.curl("/.env", *self.signed(path="/.env")), "200")
+        self.assertEqual(self.curl("/.env", *self.signed(path="/")), "401")
+        self.assertEqual(self.curl("/a?f=.env"), "402")
 
     def test_verified_agent_stays_verified_on_an_error_page(self):
         """The error page has rules without agents, so it starts anew."""
@@ -690,6 +700,24 @@ class Events(Base):
         self.assertEqual([(e["action"], e["reason"], e["path"]) for e in self.events()], [("blocked", "time", "/on5ms"), ("detected", "time", "/detect5ms")])
         self.assertEqual(sorted(p for p, _ in Backend.seen), ["/detect0", "/detect5ms", "/on0", "/on5ms"])
 
+    def test_time_limit_across_phases_and_redirects(self):
+        slow = BASE.replace("100000", "5000000") + "SecResponseBodyAccess On\n" + "".join(
+            f'SecRule REQUEST_BODY "@rx (?i)x[a-m]+{i}[^n-z]+y" "id:{100 + i},phase:2,deny,t:none,t:lowercase"\n' for i in range(60)) + 'SecRule RESPONSE_BODY "@contains ok" "id:90,phase:4,deny"\n'
+        (self.dir / "quick.conf").write_text(BASE.replace("100000", "5000000"))
+        proxy = "proxy_pass http://127.0.0.1:%d;" % self.backend.server_port
+        self.start(http=self.HTTP.format(dir=self.dir), rules=slow, server=f"""
+            location /detect {{ tripfuse detect; tripfuse_rules_file rules.conf; tripfuse_time_limit 5ms; {proxy} }}
+            location /quick {{ tripfuse on; tripfuse_rules_file quick.conf; tripfuse_time_limit 20ms; {proxy} }}
+            location /first {{ tripfuse detect; tripfuse_rules_file rules.conf; tripfuse_time_limit 0; try_files /nope /quick; }}""")
+        (self.dir / "big").write_bytes(b"y" + b"xabcdefg" * 500_000)
+        big = ["-H", "Content-Type: text/plain", "-H", "Expect:", "--data-binary", f"@{self.dir}/big"]
+        # Reported once, although phases 3 to 5 have no time left either.
+        self.assertEqual(self.curl("/detect", *big), "200")
+        self.assertEqual(self.log().count("inspection took longer"), 1)
+        # The second set of rules does not get a fresh start.
+        self.assertEqual([self.curl(p, *big) for p in ("/quick", "/first")], ["200", "403"])
+        self.assertEqual(self.events()[-1]["reason"], "time")
+
     def test_events_cannot_be_forged_or_broken(self):
         self.start(http=self.HTTP.format(dir=self.dir), location=self.WHERE,
                    rules="".join(f'SecRule ARGS "@contains zz" "id:{100 + i},phase:1,pass,log"\n' for i in range(30)) + BASE)
@@ -832,6 +860,17 @@ class DecoyFiles(Base):
         self.assertEqual(self.body(), b"ok")
         self.assertEqual(self.as_client("192.0.2.1", "/?k=" + key), "200")
         self.assertEqual([(e["action"], e["reason"]) for e in self.events()][-2:], [("detected", "decoy"), ("detected", "decoy_credential")])
+
+    def test_readers_are_still_named_after_an_error_page_without_tracker(self):
+        (self.dir / "other.conf").write_text(BASE)
+        self.begin(server=f"""
+            location = /app {{ {self.WHERE.replace("on", "detect", 1)} proxy_pass http://127.0.0.1:{self.backend.server_port}/missing; proxy_intercept_errors on; error_page 404 /e.html; }}
+            location = /e.html {{ tripfuse detect; tripfuse_rules_file other.conf; root html; }}""")
+        (self.dir / "html/e.html").write_text("none")
+        key = self.fetch("192.0.2.1")["API_KEY"]
+        self.assertEqual((self.as_client("192.0.2.9", "/app", "-H", f"X-Api-Key: {key}"), self.body()), ("404", b"none"))
+        used = self.events()[-1]
+        self.assertEqual((used["reason"], [f["client"] for f in used["fetched_by"]]), ("decoy_credential", ["192.0.2.1"]))
 
     def test_redirect_from_a_trial_location_into_a_strict_one(self):
         self.begin(server="location /trial { tripfuse detect; tripfuse_rules_file rules.conf; try_files /nope /strict; }\n"

@@ -315,11 +315,35 @@ pub unsafe extern "C" fn tf_tx_phase(t: *mut CTx, phase: c_int) -> c_int {
         if t.tx.run(phase as usize) { STOP } else { OK }
     })
 }
-/// Processor time for the whole transaction, in milliseconds.
+/// The path and query to check signatures against, if rules see another one.
+#[no_mangle]
+pub unsafe extern "C" fn tf_tx_signed_uri(t: *mut CTx, uri: Str) -> c_int {
+    with(t, |t| {
+        t.uri = uri.get().to_vec();
+        OK
+    })
+}
+/// Processor time for the whole transaction, in milliseconds. A later call
+/// changes the limit; what is spent stays spent.
 #[no_mangle]
 pub unsafe extern "C" fn tf_tx_limit_time(t: *mut CTx, ms: u64) -> c_int {
     with(t, |t| {
         t.tx.limit_time(std::time::Duration::from_millis(ms));
+        OK
+    })
+}
+/// Nanoseconds so far, to be passed on to a transaction for the same request.
+#[no_mangle]
+pub unsafe extern "C" fn tf_tx_time_spent(t: *mut CTx) -> u64 {
+    match t.as_mut() {
+        Some(t) => t.tx.time_spent(),
+        None => 0,
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn tf_tx_add_time(t: *mut CTx, nanoseconds: u64) -> c_int {
+    with(t, |t| {
+        t.tx.add_time(nanoseconds);
         OK
     })
 }

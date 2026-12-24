@@ -219,9 +219,7 @@ pub fn multipart(body: &[u8], content_type: &[u8], max_parts: usize) -> Result<M
     let delim = [b"--", &b[..]].concat();
     let mut m = Multipart::default();
     let mut lines = Lines { s: body, i: 0 };
-    // Name, file name if any, content
-    #[allow(clippy::type_complexity)]
-    let mut part: Option<(Vec<u8>, Option<Vec<u8>>, Vec<u8>)> = None;
+    let mut part: Option<Part> = None;
     let mut closed = false;
     let mut started = false;
     let mut delimiters = 0;
@@ -230,17 +228,19 @@ pub fn multipart(body: &[u8], content_type: &[u8], max_parts: usize) -> Result<M
             delimiters += 1;
             // Some applications accept a bare LF here, others read on.
             m.strict_error |= nl == 1;
-            if let Some((name, file, mut data)) = part.take() {
-                strip_newline(&mut data);
+            if let Some(Part { name, file, mut data, size, newline }) = part.take() {
+                // The last newline belongs to the delimiter.
+                let size = size - newline;
+                data.truncate(size);
                 match file {
                     Some(f) => {
                         // Django and others take a part with an empty file name
                         // for a field. Browsers send one, without content, for a
                         // file input that was left empty.
                         if f.is_empty() && !data.is_empty() {
-                            m.fields.push((name.clone(), data.clone()));
+                            m.fields.push((name.clone(), data));
                         }
-                        m.files.push((name, f, data.len()));
+                        m.files.push((name, f, size));
                     }
                     None => m.fields.push((name, data)),
                 }
@@ -331,12 +331,17 @@ pub fn multipart(body: &[u8], content_type: &[u8], max_parts: usize) -> Result<M
                 m.strict_error = true;
             }
             m.part_headers.extend(raw.into_iter().map(|h| (name.clone(), h)));
-            part = Some((name, file, Vec::new()));
+            part = Some(Part { name, file, data: Vec::new(), size: 0, newline: 0 });
         } else {
             match &mut part {
-                Some((_, _, data)) => {
-                    data.extend_from_slice(line);
-                    data.extend_from_slice(if nl == 2 { b"\r\n" } else if nl == 1 { b"\n" } else { b"" });
+                Some(p) => {
+                    p.size += line.len() + nl;
+                    p.newline = nl;
+                    // Of an uploaded file only the size is reported.
+                    if p.file.as_ref().is_none_or(Vec::is_empty) {
+                        p.data.extend_from_slice(line);
+                        p.data.extend_from_slice([&b""[..], b"\n", b"\r\n"][nl]);
+                    }
                 }
                 None if !trim(line, true, true).is_empty() => m.strict_error = true, // data outside parts
                 None => {}
@@ -378,14 +383,17 @@ fn occurrences(mut s: &[u8], what: &[u8]) -> usize {
     n
 }
 
-fn strip_newline(d: &mut Vec<u8>) {
-    if d.ends_with(b"\r\n") {
-        d.truncate(d.len() - 2);
-    } else if d.ends_with(b"\n") {
-        d.pop();
-    }
+/// A part of a multipart body that is being read.
+struct Part {
+    name: Vec<u8>,
+    file: Option<Vec<u8>>,
+    data: Vec<u8>,
+    size: usize,
+    /// Length of the last newline.
+    newline: usize,
 }
 
+/// Each line, and the length of the newline after it.
 struct Lines<'a> { s: &'a [u8], i: usize }
 impl<'a> Lines<'a> {
     fn next(&mut self) -> Option<(&'a [u8], usize)> {
@@ -393,7 +401,7 @@ impl<'a> Lines<'a> {
             return None;
         }
         let rest = &self.s[self.i..];
-        match rest.iter().position(|b| *b == b'\n') {
+        match memchr::memchr(b'\n', rest) {
             None => {
                 self.i = self.s.len();
                 Some((rest, 0))
