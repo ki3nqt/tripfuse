@@ -49,7 +49,7 @@ The same laptop, both versions side by side on one core, median of five runs:
 | POST form, 9.3 kB | 926 | 1,685 | +82% | 12,426 | 12,378 | 0% |
 | GET, SQL injection | 3,480 | 5,056 | +45% | 26,758 | 28,431 | +6% |
 
-"Now" is `7e49186`. The slowest texts the fuzzer found, 100 kB each, take 59 and 69 ms since `6a3870a`, before 343 and 304 ms.
+"Now" is `7e49186`. The slowest texts the fuzzer found, 100 kB each, take 59 and 69 ms since `6a3870a`, before 343 and 304 ms. A later run found a slower one: 101 ms, before 408 ms. The time grows in proportion to the length.
 
 ## Versions
 

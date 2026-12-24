@@ -42,6 +42,8 @@ A decoy path answers with believable content that contains a fake credential mad
 
 ### Delays
 
+> Decided against in [ADR 13](../adr/0013-no-delays.md).
+
 A waiting request costs memory, and an attacker can fill the limit on purpose. What happens beyond the limit has to be decided first: refuse, or pass without delay.
 
 ## What an attacker with a language model will do

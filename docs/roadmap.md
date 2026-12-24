@@ -20,17 +20,18 @@ The target is enterprise sites with high traffic, [ADR 9](adr/0009-enterprise-hi
 
 For large sites, in this order:
 
-1. Delays for clients that behave like scanners. Reasons are in the [discussion](discussions/2026-12-23-agents-lists-decoys.md).
-2. Metrics: requests, decisions, rule hits, inspection time, tracker use.
-3. Try a new or changed rule in detection mode while the others block, and block for a share of the traffic only.
-4. Packages for common nginx versions.
-5. Holds shared between servers. The controller could distribute them, reading the structured events of 0.3.
+1. Metrics: requests, decisions, rule hits, inspection time, tracker use.
+2. Try a new or changed rule in detection mode while the others block, and block for a share of the traffic only.
+3. Packages for common nginx versions.
+4. Holds shared between servers. The controller could distribute them, reading the structured events of 0.3.
 
 Also:
 
 - Replay protection and key directory tool for Web Bot Auth, as a separate program that updates the key file.
 - Measured comparison with `zentinel-modsec`.
 - NAXSI: `if:` conditions, `IgnoreIP`, whitelisting of internal rules.
+
+Not planned: delays for clients that look like scanners, see [ADR 13](adr/0013-no-delays.md).
 
 ## Later
 

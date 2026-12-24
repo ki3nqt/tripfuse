@@ -161,6 +161,8 @@ In a file, `{{DB_PASSWORD:24}}` becomes 24 letters and digits. `{{NAME:LENGTH:KI
 
 The sender is also held if the value came in `Authorization: Bearer`, `X-Api-Key` or `X-Auth-Token`. Elsewhere, a link on another site could have made an innocent browser send it. The addresses in `fetched_by` could have passed the value on, no more than that; they need `tripfuse_tracker`.
 
+**Let one file lead to the next.** Mention the path of a second decoy in the first, a path that nobody would guess. Scanners that try a list of names stop at the first file; an event for the second path means that somebody read the first and followed it. Each step should cost an attacker who works with a language model time and tokens, also with many sessions in parallel, and costs the server as much as a small static file. A placeholder with the same name, length and kind has the same value in every file, so the files do not contradict each other.
+
 Write your own files and make them fit your application. The one in [examples](examples/decoys/env) is public, so attackers know it. Do not use the names of real accounts, and see that no credential in the file works anywhere. Choose paths that are public: the file is sent without the password or `allow` rules of its location. All rules except those about the path apply to the request. A `server` with files of its own does not get those of `http`. In `detect` mode the files are not sent. The reasons are in [ADR 11](docs/adr/0011-decoy-files.md).
 
 ### NAXSI rules

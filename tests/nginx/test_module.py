@@ -892,6 +892,20 @@ class DecoyFiles(Base):
         time.sleep(3.1)
         self.assertEqual(self.as_client("192.0.2.9"), "200")
 
+    def test_one_file_can_lead_to_the_next(self):
+        (self.dir / "next").write_text("password: {{DB_PASSWORD:24}}\ntoken: {{NEXT:32}}\n")
+        (self.dir / "secret").write_text("s" * 40)
+        (self.dir / "yml").write_text("key: {{OTHER:32:hex}}\n")
+        (self.dir / "env").write_text("DB_PASSWORD={{DB_PASSWORD:24}}\n# moved to /ops/7f3a/db.yml\n")
+        self.start(http=self.HTTP.format(dir=self.dir) + " tripfuse_decoy_file /ops/7f3a/db.yml next;", location=self.WHERE)
+        first, second = self.fetch("192.0.2.1"), self.fetch("192.0.2.1", "/ops/7f3a/db.yml")
+        # A contradiction between files would give them away.
+        self.assertEqual(first["DB_PASSWORD"], second["password"])
+        self.fetch("192.0.2.2")
+        used = lambda value: (self.as_client("192.0.2.9", f"/?k={value}"), sorted((f["client"], f["path"]) for f in self.events()[-1]["fetched_by"]))[1]
+        self.assertEqual(used(second["token"]), [("192.0.2.1", "/ops/7f3a/db.yml")])
+        self.assertEqual(used(second["password"]), [("192.0.2.1", "/.env"), ("192.0.2.1", "/ops/7f3a/db.yml"), ("192.0.2.2", "/.env")])
+
     def test_every_way_to_send_it_is_noticed(self):
         self.begin()
         key = self.fetch()["DB_PASSWORD"]
