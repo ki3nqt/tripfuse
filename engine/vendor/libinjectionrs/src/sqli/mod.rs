@@ -528,21 +528,23 @@ impl<'a> SqliState<'a> {
                     
                     if sz3 < 32 { // make sure there is room for ending null
                         // Create merged string: a.val + ' ' + b.val
-                        let a_val = self.token_vec[left].value_as_str();
-                        let b_val = self.token_vec[left + 1].value_as_str();
-                        let merged_original = format!("{} {}", a_val, b_val);
-                        let merged_upper = merged_original.to_ascii_uppercase();
-                        
-                        let lookup_result = sqli_data::lookup_word(&merged_upper);
+                        let a_val = self.token_vec[left].value();
+                        let b_val = self.token_vec[left + 1].value();
+                        let mut merged = [0u8; 32];
+                        let found = sqli_data::may_be_phrase(a_val, b_val) && {
+                            merged[..sz1].copy_from_slice(a_val);
+                            merged[sz1] = b' ';
+                            merged[sz1 + 1..sz3].copy_from_slice(b_val);
+                            true
+                        };
+                        let lookup_result = if found { sqli_data::lookup_bytes(&merged[..sz3]) } else { TokenType::Bareword };
                         
                         if lookup_result != TokenType::Bareword {
                             // Update the first token with merged value and new type
                             self.token_vec[left].token_type = lookup_result;
                             // Update the value - store the original case version, not uppercase
-                            let merged_bytes = merged_original.as_bytes();
-                            let copy_len = merged_bytes.len().min(31); // Leave space for null terminator
-                            self.token_vec[left].val[..copy_len].copy_from_slice(&merged_bytes[..copy_len]);
-                            self.token_vec[left].len = copy_len;
+                            self.token_vec[left].val[..sz3].copy_from_slice(&merged[..sz3]);
+                            self.token_vec[left].len = sz3;
                             true
                         } else {
                             false
@@ -575,7 +577,7 @@ impl<'a> SqliState<'a> {
                        self.token_vec[left].token_type == TokenType::Variable) &&
                       self.token_vec[left + 1].token_type == TokenType::LeftParenthesis &&
                       {
-                          let val = self.token_vec[left].value_as_str();
+                          let val = self.token_vec[left].value();
                           // TSQL functions but common enough to be column names
                           self.cstrcasecmp("USER_ID", val) == 0 ||
                           self.cstrcasecmp("USER_NAME", val) == 0 ||
@@ -600,7 +602,7 @@ impl<'a> SqliState<'a> {
             // FOLD: keyword IN/NOT_IN + leftparens -> operator, else -> bareword - from apply_two_token_fold
             } else if self.token_vec[left].token_type == TokenType::Keyword &&
                       {
-                          let val = self.token_vec[left].value_as_str();
+                          let val = self.token_vec[left].value();
                           self.cstrcasecmp("IN", val) == 0 || self.cstrcasecmp("NOT IN", val) == 0
                       } {
                 if self.token_vec[left + 1].token_type == TokenType::LeftParenthesis {
@@ -623,7 +625,7 @@ impl<'a> SqliState<'a> {
             // NOTE: This rule falls through in C - no continue!
             } else if self.token_vec[left].token_type == TokenType::Operator &&
                       {
-                          let val = self.token_vec[left].value_as_str();
+                          let val = self.token_vec[left].value();
                           self.cstrcasecmp("LIKE", val) == 0 || self.cstrcasecmp("NOT LIKE", val) == 0
                       } {
                 if self.token_vec[left + 1].token_type == TokenType::LeftParenthesis {
@@ -910,7 +912,7 @@ impl<'a> SqliState<'a> {
                 // Some SQL functions like USER() have 0 args
                 // if we get User(foo), then User is not a function
                 // This should be expanded since it eliminated a lot of false positives.
-                let val = self.token_vec[left].value_as_str();
+                let val = self.token_vec[left].value();
                 if self.cstrcasecmp("USER", val) == 0 {
                     self.token_vec[left].token_type = TokenType::Bareword;
                 }
@@ -974,10 +976,10 @@ impl<'a> SqliState<'a> {
             return false;
         }
         
-        let val = token.value_as_str();
+        let val = token.value();
         match val.len() {
-            1 => matches!(val.chars().next(), Some('+' | '-' | '!' | '~')),
-            2 => val == "!!",
+            1 => matches!(val[0], b'+' | b'-' | b'!' | b'~'),
+            2 => val == b"!!",
             3 => self.cstrcasecmp("NOT", val) == 0,
             _ => false,
         }
@@ -993,9 +995,8 @@ impl<'a> SqliState<'a> {
     }
     
     /// Case-insensitive string comparison that matches C's cstrcasecmp exactly
-    fn cstrcasecmp(&self, a: &str, b: &str) -> i32 {
+    fn cstrcasecmp(&self, a: &str, b_bytes: &[u8]) -> i32 {
         let a_bytes = a.as_bytes();
-        let b_bytes = b.as_bytes();
         let n = a_bytes.len();
         
         if n != b_bytes.len() {

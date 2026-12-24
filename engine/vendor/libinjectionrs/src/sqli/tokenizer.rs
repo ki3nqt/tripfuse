@@ -151,6 +151,10 @@ impl Token {
         std::str::from_utf8(&self.val[..end]).unwrap_or("<binary>")
     }
     
+    pub fn value(&self) -> &[u8] {
+        &self.val[..self.len.min(32)]
+    }
+    
     pub fn clear(&mut self) {
         *self = Self::new();
     }

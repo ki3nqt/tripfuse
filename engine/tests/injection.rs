@@ -42,6 +42,21 @@ fn keywords_are_found_as_before() {
     }
 }
 
+/// Words that make a keyword together, and pairs that nearly do.
+#[test]
+fn phrases_are_joined_as_before() {
+    let words: Vec<&str> = libinjectionrs::sqli::sqli_data::SQL_KEYWORDS.iter().map(|k| k.word).collect();
+    let phrases: Vec<Vec<&str>> = words.iter().filter(|w| w.contains(' ')).map(|w| w.split(' ').collect()).collect();
+    assert!(phrases.len() > 100);
+    for p in &phrases {
+        for text in [p.join(" "), p.join("\t").to_lowercase(), p.join("/**/"), p[..p.len() - 1].join(" "), format!("{} {}", p[0], phrases[p[0].len()][1])] {
+            for (before, after) in [("", ""), ("1 ", " 1"), ("1' ", " (1)"), ("x union ", " select 1"), ("\\ ", " \\\\"), ("\u{e9} ", "\u{e9}")] {
+                same(format!("{before}{text}{after}").as_bytes());
+            }
+        }
+    }
+}
+
 /// `SECONDS=60` for a longer run, `SEED=…` for another one.
 #[test]
 fn random_text_is_judged_as_before() {

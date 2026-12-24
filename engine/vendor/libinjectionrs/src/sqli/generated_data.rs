@@ -9663,10 +9663,37 @@ static SLOT: [u16; SLOTS] = {
     t
 };
 
-fn find_keyword(word: &str) -> Option<usize> {
+/// By the first letter of a keyword of several words, the first letters that
+/// its other words have, one bit each.
+static PHRASES: [u32; 32] = {
+    let mut t = [0u32; 32];
+    let mut i = 0;
+    while i < SQL_KEYWORDS.len() {
+        let word = SQL_KEYWORDS[i].word.as_bytes();
+        let mut k = 1;
+        while k + 1 < word.len() {
+            if word[k] == b' ' {
+                // Fails to compile for anything but a letter.
+                assert!(word[0].is_ascii_uppercase() && word[k + 1].is_ascii_uppercase());
+                t[(word[0] - b'A') as usize] |= 1 << (word[k + 1] - b'A');
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    t
+};
+
+/// Could `a`, a blank and `b` be a keyword?
+pub fn may_be_phrase(a: &[u8], b: &[u8]) -> bool {
+    let letter = |s: &[u8]| s.first().filter(|c| c.is_ascii_alphabetic()).map(|c| (c.to_ascii_uppercase() - b'A') as usize);
+    matches!((letter(a), letter(b)), (Some(a), Some(b)) if PHRASES[a] >> b & 1 == 1)
+}
+
+fn find_keyword(word: &[u8]) -> Option<usize> {
     let mut buf = [0u8; KEYWORD_MAX];
     let upper = buf.get_mut(..word.len())?;
-    upper.copy_from_slice(word.as_bytes());
+    upper.copy_from_slice(word);
     upper.make_ascii_uppercase();
     let mut n = slot(upper);
     loop {
@@ -9679,6 +9706,10 @@ fn find_keyword(word: &str) -> Option<usize> {
 }
 
 pub fn lookup_word(word: &str) -> TokenType {
+    lookup_bytes(word.as_bytes())
+}
+
+pub fn lookup_bytes(word: &[u8]) -> TokenType {
     let result = find_keyword(word).ok_or(());
 
     if let Ok(idx) = result {
