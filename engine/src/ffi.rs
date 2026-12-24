@@ -346,6 +346,13 @@ pub unsafe extern "C" fn tf_tx_time_spent(t: *mut CTx) -> u64 {
     }
 }
 #[no_mangle]
+pub unsafe extern "C" fn tf_tx_measure(t: *mut CTx) -> c_int {
+    with(t, |t| {
+        t.tx.measure();
+        OK
+    })
+}
+#[no_mangle]
 pub unsafe extern "C" fn tf_tx_add_time(t: *mut CTx, nanoseconds: u64) -> c_int {
     with(t, |t| {
         t.tx.add_time(nanoseconds);
@@ -390,6 +397,12 @@ fn escape(out: &mut Vec<u8>, s: &[u8], max: usize) {
     if s.len() > max {
         out.extend_from_slice(b"...");
     }
+}
+
+/// Id of the rule of hit number `i`, 0 if there is none.
+#[no_mangle]
+pub unsafe extern "C" fn tf_tx_hit(t: *const CTx, i: usize) -> u32 {
+    t.as_ref().filter(|t| !t.broken).and_then(|t| t.tx.hits.get(i)).map_or(0, |h| h.rule)
 }
 
 /// Formats rule hit number `i` as a log line; returns its length, 0 if none.

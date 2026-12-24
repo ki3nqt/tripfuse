@@ -1,5 +1,10 @@
 # Upgrading
 
+## After the metrics of 2026-12-24
+
+- **Restart nginx, do not only reload it.** The tracker zone has a new layout, and a reload keeps the old memory.
+- Nothing is counted without `tripfuse_metrics`.
+
 ## After the kinds of agents of 2026-12-24
 
 - `TX:agent` and `$tripfuse_agent` can be `claimed`, and `invalid` also stands for a name from the wrong address. Both need `names` in the file of agents, so nothing changes with an old file.

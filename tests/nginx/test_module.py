@@ -683,6 +683,21 @@ SecRule TX:agent_id "@streq https://agent.test" "id:41,phase:1,pass,nolog,setvar
         self.assertEqual(self.curl("/t"), "404")
         self.assertEqual(self.curl("/a"), "403")
 
+    def test_new_address_after_a_redirect_is_inspected_with_the_body(self):
+        proxy = "proxy_pass http://127.0.0.1:%d;" % self.backend.server_port
+        self.start(http="tripfuse_tracker_zone t:1m;", rules=BASE + 'SecRule REMOTE_ADDR "@streq 198.51.100.9" "id:48,phase:2,deny,status:402,chain"\nSecRule ARGS:n "@streq 1"\n',
+                   server=f"""tripfuse on; tripfuse_rules_file rules.conf; tripfuse_tracker zone=t hold=60s; tripfuse_decoy /in/trap;
+                       location /a {{ try_files /nope /in/x; }} location /t {{ try_files /nope /in/trap; }}
+                       location /in/ {{ {self.REAL_IP} tripfuse_deny 203.0.113.0/24; {proxy} }}""", location="")
+        away = lambda ip, path, *args: self.curl(path, "-H", f"X-Real-IP: {ip}", *args)
+        self.assertEqual(away("198.51.100.9", "/a", "-d", "n=1"), "402")
+        self.assertEqual(away("198.51.100.8", "/a", "-d", "n=1"), "200")
+        self.assertEqual(Backend.seen[-1][1], b"n=1")
+        self.assertEqual(away("203.0.113.5", "/a", "-d", "n=2"), "403")
+        # The hold is for the client, not for the proxy that everybody comes through.
+        self.assertEqual(away("198.51.100.8", "/t"), "404")
+        self.assertEqual([away(ip, "/a", "-d", "n=2") for ip in ("198.51.100.8", "198.51.100.7")], ["403", "200"])
+
     def test_kind_is_kept_where_there_is_no_list_of_agents(self):
         (self.dir / "agents.json").write_text(json.dumps({"agents": self.LOCAL}))
         (self.dir / "other.conf").write_text('SecRuleEngine On\nSecRule TX:agent_kind|TX:agent_claim "@streq assistant" "id:1,phase:1,pass,setvar:tx.n=+1"\n'
@@ -1033,6 +1048,71 @@ class DecoyFiles(Base):
             r = self.start(server=text, check=False)
             self.assertNotEqual(r.returncode, 0, text)
             self.assertIn(why, r.stderr)
+
+
+class Metrics(Base):
+    ON = "tripfuse on; tripfuse_rules_file rules.conf; "
+    SHOW = "location = /metrics { tripfuse_metrics; access_log off; } "
+    RULES = BASE + 'SecRule ARGS "@contains note" "id:13,phase:2,pass,log"\n'
+
+    def metrics(self):
+        text = subprocess.run(["curl", "-s", f"http://127.0.0.1:{self.port}/metrics"], capture_output=True, text=True).stdout
+        out = {}
+        for line in text.splitlines():
+            if line.startswith("#"):
+                continue
+            name, value = line.rsplit(" ", 1)
+            self.assertNotIn(name, out)
+            self.assertRegex(line, r'^[a-z_]+(\{[a-z]+="[^"]*"(,[a-z]+="[^"]*")*\})? [0-9.]+$')
+            out[name] = float(value)
+        return out
+
+    def requests(self):
+        return {tuple(re.findall('"(.*?)"', k)): v for k, v in self.metrics().items() if k.startswith("tripfuse_requests") and v}
+
+    def test_counts_what_happened(self):
+        self.start(http="tripfuse_tracker_zone t:1m;", rules=self.RULES, location=self.ON + "tripfuse_tracker zone=t hold=60s; tripfuse_decoy /.env;",
+                   server=self.SHOW + "location /no { %s tripfuse_deny 127.0.0.1; } location /try { %s proxy_pass http://127.0.0.1:%d; }" % (self.ON, self.ON.replace("on", "detect", 1), self.backend.server_port))
+        for path in ("/", "/", "/no", "/?a=attack", "/try?a=attack", "/?a=note", "/?a=note&b=attack", "/.env", "/"):
+            self.curl(path)
+        self.assertEqual(self.requests(), {("passed", ""): 3, ("blocked", "denied"): 1, ("blocked", "rule"): 2, ("detected", "rule"): 1, ("blocked", "decoy"): 1, ("blocked", "held"): 1})
+        m = self.metrics()
+        self.assertEqual((m['tripfuse_rule_hits_total{rule="10"}'], m['tripfuse_rule_hits_total{rule="13"}']), (3, 1))
+        self.assertEqual((m['tripfuse_tracker_clients{zone="t"}'], m['tripfuse_tracker_holds_total{zone="t",mode="on"}'], m['tripfuse_tracker_holds_total{zone="t",mode="detect"}']), (1, 1, 0))
+        # The one refused for its address never reached the engine.
+        self.assertEqual((m["tripfuse_inspection_seconds_count"], m['tripfuse_inspection_seconds_bucket{le="+Inf"}']), (8, 8))
+        buckets = [v for k, v in m.items() if "_bucket" in k]
+        self.assertEqual(buckets, sorted(buckets))
+        self.assertGreater(m["tripfuse_inspection_seconds_sum"], 0)
+        self.assertEqual((self.curl("/metrics", "-I"), self.curl("/metrics", "-d", "a=1")), ("200", "405"))
+
+    def test_nothing_is_lost_with_many_workers_and_a_reload(self):
+        self.start(rules=self.RULES, server=self.SHOW, workers=4)
+        load = [subprocess.Popen(["curl", "-s", "-Z", "--parallel-max", "8", "-o", "/dev/null", f"http://127.0.0.1:{self.port}/?a=note&n=[1-400]"], stderr=subprocess.DEVNULL) for _ in range(3)]
+        time.sleep(0.1)
+        os.kill(self.nginx.pid, signal.SIGHUP)
+        self.assertEqual([p.wait() for p in load], [0] * 3)
+        time.sleep(0.3)
+        self.assertEqual(self.requests(), {("passed", ""): 1200})
+        self.assertEqual(self.metrics()['tripfuse_rule_hits_total{rule="13"}'], 1200)
+
+    def test_a_redirect_counts_one_request_and_the_rules_of_both(self):
+        (self.dir / "other.conf").write_text('SecRuleEngine On\nSecRule ARGS "@contains note" "id:14,phase:1,pass,log"\n')
+        self.start(rules=self.RULES, location=self.ON + "try_files /nope /other;",
+                   server=self.SHOW + "location /other { tripfuse on; tripfuse_rules_file other.conf; proxy_pass http://127.0.0.1:%d; }" % self.backend.server_port)
+        self.assertEqual(self.curl("/?a=note"), "200")
+        m = self.metrics()
+        self.assertEqual((self.requests(), m['tripfuse_rule_hits_total{rule="13"}'], m['tripfuse_rule_hits_total{rule="14"}']), ({("passed", ""): 1}, 1, 1))
+
+    def test_more_rules_than_places(self):
+        self.start(rules="SecRuleEngine On\n" + "".join(f'SecAction "id:{i},phase:1,pass,log"\n' for i in range(1, 2301)), server=self.SHOW)
+        for _ in range(12):  # a request reports 200 at most
+            self.assertEqual(self.curl("/"), "200")
+        self.assertEqual(sum(v for k, v in self.metrics().items() if "rule_hits" in k), 2400)
+
+    def test_a_tracker_zone_of_the_same_name_is_refused(self):
+        out = self.start(http="tripfuse_tracker_zone tripfuse_metrics:1m;", server=self.SHOW, check=False)
+        self.assertIn("already declared for a different use", out.stderr)
 
 
 class Tls(Base):

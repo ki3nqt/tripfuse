@@ -75,10 +75,12 @@ int    tf_tx_phase(tf_tx *t, int phase);
 int    tf_tx_blocking(tf_tx *t);
 int    tf_tx_signed_uri(tf_tx *t, tf_str uri);
 int    tf_tx_limit_time(tf_tx *t, uint64_t ms);
+int    tf_tx_measure(tf_tx *t);
 uint64_t tf_tx_time_spent(tf_tx *t);
 int    tf_tx_add_time(tf_tx *t, uint64_t nanoseconds);
 int    tf_tx_out_of_time(tf_tx *t);
 void   tf_tx_verdict(const tf_tx *t, int would, tf_verdict *out);
+uint32_t tf_tx_hit(const tf_tx *t, size_t i);
 size_t tf_tx_log(const tf_tx *t, size_t i, unsigned char *buf, size_t len);
 size_t tf_tx_event(const tf_tx *t, const tf_event *e, unsigned char *buf, size_t len);
 

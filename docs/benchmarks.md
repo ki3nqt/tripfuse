@@ -51,6 +51,8 @@ The same laptop, both versions side by side on one core, median of five runs:
 
 "Now" is `7e49186`. The slowest texts the fuzzer found, 100 kB each, take 59 and 69 ms since `6a3870a`, before 343 and 304 ms. A later run found a slower one: 101 ms, before 408 ms. The time grows in proportion to the length.
 
+`tripfuse_metrics` changes throughput by 0 to -1.4% with CRS, median of five runs, and by +1 to -7% with NAXSI rules, median of seven: about two microseconds for a request.
+
 ## Versions
 
 nginx 1.30.9, OWASP CRS 4.32.0, tripfuse 0.2.0, ModSecurity 3.0.16 with PCRE2, YAJL and libxml2, ModSecurity-nginx from its main branch, everything built with default options. A virtual machine with two CPU cores; the load generator ran on the same machine.

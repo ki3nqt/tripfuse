@@ -22,6 +22,8 @@ pub struct Budget {
     spent: u64,
     since: Option<u64>,
     bytes: usize,
+    /// Small requests are timed as well, for statistics.
+    pub exact: bool,
     pub over: bool,
 }
 
@@ -49,6 +51,13 @@ impl Budget {
 
     pub fn spent(&self) -> u64 {
         self.spent
+    }
+
+    /// A call into the engine begins, `pause` ends it.
+    pub fn resume(&mut self) {
+        if self.exact {
+            self.read();
+        }
     }
 
     /// `bytes` are about to be examined.
@@ -113,6 +122,19 @@ mod tests {
         work(&mut Budget::default());
         paused.take(BYTES_PER_READING);
         assert!(!free.over && !paused.over);
+    }
+
+    #[test]
+    fn small_requests_count_only_if_asked_to() {
+        for exact in [false, true] {
+            let mut b = Budget { exact, ..Budget::default() };
+            b.resume();
+            let until = thread_time() + 100_000;
+            while thread_time() < until {}
+            b.take(10);
+            b.pause();
+            assert_eq!(b.spent() >= 100_000, exact);
+        }
     }
 
     #[test]

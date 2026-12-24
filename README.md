@@ -94,6 +94,7 @@ server {
 | `tripfuse_tracker_zone NAME:SIZE` | Shared memory for client behaviour, in `http` |
 | `tripfuse_tracker zone=NAME [window=60s] [paths=60] [errors=30] [hits=5] [hold=10m] \| off` | Hold a client when two of the three limits are reached |
 | `tripfuse_pqc off \| log \| require` | Policy for post-quantum key exchange |
+| `tripfuse_metrics` | Only in a `location`, which then answers with [metrics](#metrics). Nothing is counted without it |
 
 Variables for logs: `$tripfuse_action`, `$tripfuse_rule`, `$tripfuse_score`, `$tripfuse_agent`, `$tripfuse_agent_kind`, `$tripfuse_agent_claim`, `$tripfuse_pqc`, `$tripfuse_event`, `$tripfuse_log`. Variables for rules: `TX:agent`, `TX:agent_id`, `TX:agent_kind`, `TX:agent_claim`, `TX:tls_group`, `TX:pqc`, `TX:decoy`, `TX:decoy_credential`, `TX:client_paths`, `TX:client_errors`, `TX:client_hits`.
 
@@ -111,6 +112,27 @@ access_log logs/tripfuse.json tripfuse_json buffer=64k flush=1s if=$tripfuse_log
 ```
 
 `action` is `blocked`, `detected`, `passed` or `answered` (with a decoy file). `reason` is `rule`, `denied` (deny list), `decoy`, `decoy_credential`, `held`, `key_exchange`, `size`, `time` or `error`. `agent`, `agent_kind`, `agent_claim` and `post_quantum` appear when known. The event names the places where rules matched instead of the values, and leaves out the query, because both can hold personal data. Names of parameters, cookies and paths come from the client, though: a cookie sent without a name appears with its text as the name. At most 16 rules are listed; `rules_total` has the full number. Use `escape=none`: the object is escaped already.
+
+### Metrics
+
+```nginx
+server {
+    listen 127.0.0.1:9145;
+    location = /metrics { tripfuse off; tripfuse_metrics; }
+}
+```
+
+The answer is in the text format of Prometheus and covers all servers of this nginx. Restrict who can read it, as with `stub_status`.
+
+| Metric | Labels | |
+|---|---|---|
+| `tripfuse_requests_total` | `action`, `reason` | As in the [events](#events-for-other-systems). Requests in locations with `tripfuse off` are not counted |
+| `tripfuse_inspection_seconds` | `le` | Histogram of the processor time spent on the rules and the body of one request |
+| `tripfuse_rule_hits_total` | `rule` | Matches of rules that log, at most 200 for one request |
+| `tripfuse_engine_errors_total` | | Failures of the engine itself. Any at all is worth a look |
+| `tripfuse_tracker_clients`, `_evicted_total`, `_holds_total` | `zone`, `mode` | Clients in memory, those that had to make room for others, and holds. If many are evicted, the zone is too small |
+
+No label contains anything that a client sends. The counters survive a reload and begin at zero after a restart. With CRS the cost is lost in the noise; with NAXSI rules throughput drops by up to 7%, since small requests are timed as well.
 
 ### Kinds of agents
 

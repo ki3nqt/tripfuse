@@ -27,7 +27,37 @@
 
 /* Why a request was refused, or would have been. */
 enum { NO_REASON, REASON_RULE, REASON_HELD, REASON_DECOY, REASON_DENIED, REASON_PQC, REASON_SIZE, REASON_ERROR,
-       REASON_CREDENTIAL, REASON_TIME };
+       REASON_CREDENTIAL, REASON_TIME, REASONS };
+static ngx_str_t  reasons[] = {
+    ngx_null_string, ngx_string("rule"), ngx_string("held"), ngx_string("decoy"), ngx_string("denied"),
+    ngx_string("key_exchange"), ngx_string("size"), ngx_string("error"),
+    ngx_string("decoy_credential"), ngx_string("time")
+};
+
+enum { PASSED, DETECTED, BLOCKED, ANSWERED, ACTIONS };
+static ngx_str_t  actions[] = { ngx_string("passed"), ngx_string("detected"), ngx_string("blocked"), ngx_string("answered") };
+
+/* Upper ends of the ranges of inspection time, in microseconds. */
+static const ngx_uint_t  ranges[] = { 50, 100, 250, 500, 1000, 2500, 5000, 10000, 50000, 250000 };
+#define RANGES       (sizeof(ranges) / sizeof(ranges[0]))
+#define RULES        2048   /* counted one by one */
+
+/* Written by all workers, also by old ones after a reload. */
+typedef struct {
+    ngx_atomic_t     requests[ACTIONS][REASONS];
+    ngx_atomic_t     took[RANGES + 1];
+    ngx_atomic_t     took_sum;            /* microseconds */
+    ngx_atomic_t     errors;
+    ngx_atomic_t     other_rules;
+    struct {
+        ngx_atomic_t  id;                 /* 0 if free */
+        ngx_atomic_t  hits;
+    }                rules[RULES];
+} metrics_t;
+
+typedef struct {
+    ngx_shm_zone_t  *metrics;             /* NULL: nothing is counted */
+} main_conf_t;
 
 typedef struct {
     ngx_uint_t  is_file;
@@ -75,6 +105,9 @@ typedef struct {
     ngx_rbtree_t       tree;
     ngx_rbtree_node_t  sentinel;
     ngx_queue_t        lru;
+    ngx_uint_t         clients;
+    ngx_uint_t         evicted;
+    ngx_uint_t         holds[2];           /* real ones, and in detection mode */
     tf_fetch           fetches[FETCHES];   /* free if `file` is 0 */
 } tracker_sh_t;
 
@@ -122,7 +155,9 @@ typedef struct {
 
 static ngx_int_t init(ngx_conf_t *cf);
 static ngx_int_t add_variables(ngx_conf_t *cf);
+static void *create_main_conf(ngx_conf_t *cf);
 static void *create_conf(ngx_conf_t *cf);
+static char *set_metrics(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
 static char *merge_conf(ngx_conf_t *cf, void *parent, void *child);
 static char *set_source(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
 static char *set_tracker(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
@@ -180,11 +215,13 @@ static ngx_command_t  commands[] = {
       0, 0, NULL },
     { ngx_string("tripfuse_tracker"), ANYWHERE|NGX_CONF_1MORE, set_tracker,
       NGX_HTTP_LOC_CONF_OFFSET, 0, NULL },
+    { ngx_string("tripfuse_metrics"), NGX_HTTP_LOC_CONF|NGX_CONF_NOARGS, set_metrics,
+      NGX_HTTP_MAIN_CONF_OFFSET, 0, NULL },
     ngx_null_command
 };
 
 static ngx_http_module_t  module_ctx = {
-    add_variables, init, NULL, NULL, NULL, NULL, create_conf, merge_conf
+    add_variables, init, create_main_conf, NULL, NULL, NULL, create_conf, merge_conf
 };
 
 ngx_module_t  ngx_http_tripfuse_module = {
@@ -201,6 +238,83 @@ str(ngx_str_t s)
     r.data = s.data;
     r.len = s.len;
     return r;
+}
+
+
+/* -------------------------------------------------------------- metrics */
+
+/* The rule that refused the request, or would have. 0 if there is none. */
+static uint32_t
+matched_rule(ctx_t *ctx)
+{
+    tf_verdict  v;
+
+    tf_tx_verdict(ctx->tx, 0, &v);
+    if (v.action == 0) {
+        tf_tx_verdict(ctx->tx, 1, &v);
+    }
+    return v.action ? v.rule : 0;
+}
+
+
+static metrics_t *
+metrics(ngx_http_request_t *r)
+{
+    main_conf_t  *mcf = ngx_http_get_module_main_conf(r, ngx_http_tripfuse_module);
+
+    return mcf->metrics ? mcf->metrics->data : NULL;
+}
+
+
+/* Ids come from the configuration, so a client cannot fill the table. */
+static void
+count_rule(metrics_t *m, ngx_atomic_uint_t id)
+{
+    ngx_uint_t  i, at = (ngx_uint_t) ((uint32_t) id * 2654435769u) >> 21;
+
+    for (i = 0; i < 32; i++, at = (at + 1) % RULES) {
+        if (m->rules[at].id == id || (m->rules[at].id == 0 && ngx_atomic_cmp_set(&m->rules[at].id, 0, id))
+            || m->rules[at].id == id)
+        {
+            (void) ngx_atomic_fetch_add(&m->rules[at].hits, 1);
+            return;
+        }
+    }
+    (void) ngx_atomic_fetch_add(&m->other_rules, 1);
+}
+
+
+static ngx_uint_t
+action_of(ctx_t *ctx)
+{
+    return ctx->blocked ? BLOCKED : ctx->answered ? ANSWERED : (ctx->reason || matched_rule(ctx) || ctx->earlier) ? DETECTED : PASSED;
+}
+
+
+static ngx_uint_t
+reason_of(ctx_t *ctx)
+{
+    return (ctx->reason == NO_REASON && (matched_rule(ctx) || ctx->earlier)) ? REASON_RULE : ctx->reason;
+}
+
+
+static void
+count_request(ngx_http_request_t *r, ctx_t *ctx)
+{
+    uint64_t    us;
+    metrics_t  *m = metrics(r);
+    ngx_uint_t  i;
+
+    if (m == NULL) {
+        return;
+    }
+    (void) ngx_atomic_fetch_add(&m->requests[action_of(ctx)][reason_of(ctx)], 1);
+    if (ctx->tx) {
+        us = tf_tx_time_spent(ctx->tx) / 1000;
+        for (i = 0; i < RANGES && us > ranges[i]; i++) { /* void */ }
+        (void) ngx_atomic_fetch_add(&m->took[i], 1);
+        (void) ngx_atomic_fetch_add(&m->took_sum, (ngx_atomic_int_t) us);
+    }
 }
 
 
@@ -308,6 +422,9 @@ client_find(tracker_conf_t *t, u_char *addr, ngx_uint_t create)
     }
 
     c = ngx_slab_alloc_locked(pool, sizeof(client_t));
+    if (c != NULL) {
+        sh->clients++;
+    }
 
     if (c == NULL && !ngx_queue_empty(&sh->lru)) {
         /* Make room: the oldest entry, preferring one that is not held. A
@@ -323,6 +440,7 @@ client_find(tracker_conf_t *t, u_char *addr, ngx_uint_t create)
         c = ngx_queue_data(q, client_t, queue);
         ngx_queue_remove(q);
         ngx_rbtree_delete(&sh->tree, &c->node);
+        sh->evicted++;
     }
     if (c == NULL) {
         return NULL;
@@ -415,6 +533,7 @@ tracker_hold(ngx_http_request_t *r, loc_conf_t *conf, const char *why)
     c = client_find(t, addr, 1);
     if (c != NULL && c->held_until <= ngx_time()) {
         c->held_until = ngx_time() + t->hold;
+        ((tracker_sh_t *) t->zone->data)->holds[conf->mode != MODE_ON]++;
         newly = 1;
     }
     ngx_shmtx_unlock(&pool->mutex);
@@ -558,6 +677,7 @@ tracker_update(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx, ngx_uint_t h
     signals = (paths >= t->paths) + (c->errors >= t->errors) + (c->hits >= t->hits);
     if (signals >= 2 && c->held_until <= now) {
         c->held_until = now + t->hold;
+        ((tracker_sh_t *) t->zone->data)->holds[conf->mode != MODE_ON]++;
         newly = 1;
     }
     signals = c->errors;
@@ -637,6 +757,11 @@ find_ctx(ngx_http_request_t *r)
 static ngx_int_t
 engine_failed(ngx_http_request_t *r, loc_conf_t *conf, ctx_t *ctx)
 {
+    metrics_t  *m = metrics(r);
+
+    if (m) {
+        (void) ngx_atomic_fetch_add(&m->errors, 1);
+    }
     ngx_log_error(NGX_LOG_CRIT, r->connection->log, 0, "tripfuse: internal error, request %s",
                   conf->fail_open ? "passed" : "refused");
     if (conf->fail_open || conf->mode == MODE_DETECT) {
@@ -1143,25 +1268,16 @@ write_log(ngx_http_request_t *r, ctx_t *ctx)
     size_t  i, n;
     u_char  line[1400];
 
+    metrics_t  *m = metrics(r);
+
     (void) tf_tx_phase(ctx->tx, 5);
 
+    for (i = 0; m && (n = tf_tx_hit(ctx->tx, i)) > 0; i++) {
+        count_rule(m, n);
+    }
     for (i = 0; (n = tf_tx_log(ctx->tx, i, line, sizeof(line))) > 0; i++) {
         ngx_log_error(NGX_LOG_WARN, r->connection->log, 0, "tripfuse: %*s", n, line);
     }
-}
-
-
-/* The rule that refused the request, or would have. 0 if there is none. */
-static uint32_t
-matched_rule(ctx_t *ctx)
-{
-    tf_verdict  v;
-
-    tf_tx_verdict(ctx->tx, 0, &v);
-    if (v.action == 0) {
-        tf_tx_verdict(ctx->tx, 1, &v);
-    }
-    return v.action ? v.rule : 0;
 }
 
 
@@ -1297,6 +1413,9 @@ inspect(ngx_http_request_t *r)
         ctx->lured = lured;
         ctx->time_limit = conf->time_limit;
         tf_tx_add_time(ctx->tx, spent);
+        if (metrics(r)) {
+            tf_tx_measure(ctx->tx);
+        }
         tf_tx_limit_time(ctx->tx, conf->time_limit);
         if (verified && !ctx->verified) {
             ctx->verified = 1;
@@ -1646,6 +1765,10 @@ log_handler(ngx_http_request_t *r)
         return NGX_OK;
     }
     ctx = find_ctx(r);
+    if (ctx && ctx->blocked && (ctx->tx == NULL || !ctx->begun)) {
+        /* On the deny list, refused before the engine. */
+        count_request(r, ctx);
+    }
     if (ctx == NULL || ctx->tx == NULL || !ctx->begun) {
         return NGX_OK;
     }
@@ -1654,6 +1777,7 @@ log_handler(ngx_http_request_t *r)
                               str(r->http_protocol));
     }
     write_log(r, ctx);
+    count_request(r, ctx);
 
     /* What counts against a client is a request the policy would refuse. */
     rule = matched_rule(ctx);
@@ -1680,10 +1804,7 @@ enum { VAR_ACTION, VAR_RULE, VAR_SCORE, VAR_AGENT, VAR_KIND, VAR_CLAIM, VAR_PQC,
 static ngx_str_t
 action(ctx_t *ctx)
 {
-    static ngx_str_t  blocked = ngx_string("blocked"), detected = ngx_string("detected"), passed = ngx_string("passed"),
-                      answered = ngx_string("answered");
-
-    return ctx->blocked ? blocked : ctx->answered ? answered : (ctx->reason || matched_rule(ctx) || ctx->earlier) ? detected : passed;
+    return actions[action_of(ctx)];
 }
 
 
@@ -1703,16 +1824,8 @@ event(ngx_http_request_t *r, ctx_t *ctx, ngx_str_t *out)
     u_char             buf[16384];
     ngx_str_t          uri = r->unparsed_uri;
     tf_event           e;
-    ngx_uint_t         i, reason = ctx->reason;
-    static ngx_str_t   reasons[] = {
-        ngx_null_string, ngx_string("rule"), ngx_string("held"), ngx_string("decoy"), ngx_string("denied"),
-        ngx_string("key_exchange"), ngx_string("size"), ngx_string("error"),
-        ngx_string("decoy_credential"), ngx_string("time")
-    };
+    ngx_uint_t         i;
 
-    if (reason == NO_REASON && (matched_rule(ctx) || ctx->earlier)) {
-        reason = REASON_RULE;
-    }
     /* What follows the path can hold personal data. */
     for (i = 0; i < uri.len && uri.data[i] != '?' && uri.data[i] != '#'; i++) { /* void */ }
     uri.len = i;
@@ -1724,7 +1837,7 @@ event(ngx_http_request_t *r, ctx_t *ctx, ngx_str_t *out)
     e.host = str(r->headers_in.host ? r->headers_in.host->value : r->headers_in.server);
     e.path = str(uri);
     e.action = str(action(ctx));
-    e.reason = str(reasons[reason]);
+    e.reason = str(reasons[reason_of(ctx)]);
     e.agent = str(agent(ctx));
     e.agent_kind = str(ctx->agent_kind);
     e.agent_claim = str(ctx->agent_claim);
@@ -2356,4 +2469,148 @@ init(ngx_conf_t *cf)
     next_body_filter = ngx_http_top_body_filter;
     ngx_http_top_body_filter = body_filter;
     return NGX_OK;
+}
+
+
+static ngx_int_t
+metrics_init(ngx_shm_zone_t *zone, void *old)
+{
+    ngx_slab_pool_t  *pool = (ngx_slab_pool_t *) zone->shm.addr;
+
+    zone->data = old ? old : zone->shm.exists ? pool->data : ngx_slab_calloc(pool, sizeof(metrics_t));
+    pool->data = zone->data;
+    return zone->data ? NGX_OK : NGX_ERROR;
+}
+
+
+/* In the text format of Prometheus. */
+static ngx_int_t
+metrics_handler(ngx_http_request_t *r)
+{
+    u_char           *p, *last;
+    size_t            size = 8192;
+    ngx_int_t         rc;
+    metrics_t        *m = metrics(r);
+    ngx_uint_t        i, a, sum, zones = 0;
+    ngx_shm_zone_t   *z;
+    tracker_sh_t     *sh;
+    ngx_list_part_t  *part;
+    ngx_http_complex_value_t  cv;
+    static ngx_str_t  type = ngx_string("text/plain; version=0.0.4");
+    static const char *const  names[] = { "clients gauge", "evicted_total counter", "holds_total counter" };
+
+    if (!(r->method & (NGX_HTTP_GET|NGX_HTTP_HEAD))) {
+        return NGX_HTTP_NOT_ALLOWED;
+    }
+    rc = ngx_http_discard_request_body(r);
+    if (rc != NGX_OK) {
+        return rc;
+    }
+
+    for (i = 0; i < RULES; i++) {
+        size += m->rules[i].id ? sizeof("tripfuse_rule_hits_total{rule=\"\"} \n") + 2 * NGX_INT_T_LEN : 0;
+    }
+    part = (ngx_list_part_t *) &ngx_cycle->shared_memory.part;
+    for ( ; part; part = part->next) {
+        z = part->elts;
+        for (i = 0; i < part->nelts; i++) {
+            if (z[i].tag == &ngx_http_tripfuse_module) {
+                zones++;
+                size += 4 * (sizeof("tripfuse_tracker_holds_total{zone=\"\",mode=\"detect\"} \n") + NGX_INT_T_LEN + z[i].shm.name.len);
+            }
+        }
+    }
+    p = ngx_pnalloc(r->pool, size);
+    if (p == NULL) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+    cv.value.data = p;
+    last = p + size;
+
+    p = ngx_slprintf(p, last, "# HELP tripfuse_requests_total Requests by what was done and why.\n# TYPE tripfuse_requests_total counter\n");
+    for (a = 0; a < ACTIONS; a++) {
+        for (i = 0; i < REASONS; i++) {
+            /* Those that can occur are there from the start, or the first one would not show as a change. */
+            if (m->requests[a][i] || (a == PASSED ? i == NO_REASON : a == ANSWERED ? i == REASON_DECOY : i != NO_REASON)) {
+                p = ngx_slprintf(p, last, "tripfuse_requests_total{action=\"%V\",reason=\"%V\"} %uA\n",
+                                 &actions[a], &reasons[i], m->requests[a][i]);
+            }
+        }
+    }
+
+    p = ngx_slprintf(p, last, "# HELP tripfuse_inspection_seconds Processor time for one request.\n# TYPE tripfuse_inspection_seconds histogram\n");
+    for (sum = 0, i = 0; i < RANGES; i++) {
+        sum += m->took[i];
+        p = ngx_slprintf(p, last, "tripfuse_inspection_seconds_bucket{le=\"0.%06ui\"} %ui\n", ranges[i], sum);
+    }
+    sum += m->took[RANGES];
+    a = m->took_sum;
+    p = ngx_slprintf(p, last, "tripfuse_inspection_seconds_bucket{le=\"+Inf\"} %ui\ntripfuse_inspection_seconds_sum %ui.%06ui\n"
+                     "tripfuse_inspection_seconds_count %ui\n", sum, a / 1000000, a % 1000000, sum);
+
+    p = ngx_slprintf(p, last, "# HELP tripfuse_engine_errors_total Failures of the engine itself.\n# TYPE tripfuse_engine_errors_total counter\n"
+                     "tripfuse_engine_errors_total %uA\n", m->errors);
+
+    p = ngx_slprintf(p, last, "# HELP tripfuse_rule_hits_total Matches of rules that log.\n# TYPE tripfuse_rule_hits_total counter\n");
+    for (i = 0; i < RULES; i++) {
+        if (m->rules[i].id) {
+            p = ngx_slprintf(p, last, "tripfuse_rule_hits_total{rule=\"%uA\"} %uA\n", m->rules[i].id, m->rules[i].hits);
+        }
+    }
+    if (m->other_rules) {
+        p = ngx_slprintf(p, last, "tripfuse_rule_hits_total{rule=\"other\"} %uA\n", m->other_rules);
+    }
+
+    for (a = 0; zones && a < 3; a++) {
+        p = ngx_slprintf(p, last, "# TYPE tripfuse_tracker_%s\n", names[a]);
+        for (part = (ngx_list_part_t *) &ngx_cycle->shared_memory.part; part; part = part->next) {
+            z = part->elts;
+            for (i = 0; i < part->nelts; i++) {
+                if (z[i].tag != &ngx_http_tripfuse_module) {
+                    continue;
+                }
+                sh = z[i].data;
+                if (a == 0) {
+                    p = ngx_slprintf(p, last, "tripfuse_tracker_clients{zone=\"%V\"} %ui\n", &z[i].shm.name, sh->clients);
+                } else if (a == 1) {
+                    p = ngx_slprintf(p, last, "tripfuse_tracker_evicted_total{zone=\"%V\"} %ui\n", &z[i].shm.name, sh->evicted);
+                } else {
+                    p = ngx_slprintf(p, last, "tripfuse_tracker_holds_total{zone=\"%V\",mode=\"on\"} %ui\n"
+                                     "tripfuse_tracker_holds_total{zone=\"%V\",mode=\"detect\"} %ui\n",
+                                     &z[i].shm.name, sh->holds[0], &z[i].shm.name, sh->holds[1]);
+                }
+            }
+        }
+    }
+
+    cv.value.len = p - cv.value.data;
+    ngx_memzero(&cv.lengths, sizeof(cv) - offsetof(ngx_http_complex_value_t, lengths));
+    return ngx_http_send_response(r, NGX_HTTP_OK, &type, &cv);
+}
+
+
+static void *
+create_main_conf(ngx_conf_t *cf)
+{
+    return ngx_pcalloc(cf->pool, sizeof(main_conf_t));
+}
+
+
+static char *
+set_metrics(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    static ngx_str_t           name = ngx_string("tripfuse_metrics");
+    static ngx_uint_t          tag;    /* not a tracker zone, whatever its name */
+    main_conf_t               *mcf = conf;
+    ngx_http_core_loc_conf_t  *clcf = ngx_http_conf_get_module_loc_conf(cf, ngx_http_core_module);
+
+    clcf->handler = metrics_handler;
+    if (mcf->metrics == NULL) {
+        mcf->metrics = ngx_shared_memory_add(cf, &name, ngx_align(sizeof(metrics_t), ngx_pagesize) + 8 * ngx_pagesize, &tag);
+        if (mcf->metrics == NULL) {
+            return NGX_CONF_ERROR;
+        }
+        mcf->metrics->init = metrics_init;
+    }
+    return NGX_CONF_OK;
 }

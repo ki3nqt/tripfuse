@@ -253,6 +253,11 @@ impl Tx {
 
     // -------------------------------------------------------------- input
 
+    /// Times small requests too, which costs a few readings of the clock.
+    pub fn measure(&mut self) {
+        self.budget.exact = true;
+    }
+
     /// Processor time for all phases together. When it is used up, a request is
     /// refused: what was not examined must not pass as harmless.
     pub fn limit_time(&mut self, limit: std::time::Duration) {
@@ -407,6 +412,7 @@ impl Tx {
 
     /// `overflow`: the body was longer than the limit and `data` is only its start.
     pub fn request_body(&mut self, data: &[u8], overflow: bool) {
+        self.budget.resume();
         self.budget.take(data.len());
         if !self.budget.over {
             self.parse_body(data, overflow);
@@ -1031,6 +1037,10 @@ impl Tx {
     /// request although nothing was left out: the next one could not run, and by
     /// then the application may have acted on the request.
     pub fn run(&mut self, phase: usize) -> bool {
+        // The clock is not free, and most rule sets leave some phases empty.
+        if self.rules.phases.get(phase - 1).is_some_and(|p| !p.is_empty()) {
+            self.budget.resume();
+        }
         let stop = !self.budget.over && self.run_rules(phase);
         self.budget.pause();
         if stop || !self.budget.over || phase == 5 || self.mode == Mode::Off || self.verdict.is_some() {
