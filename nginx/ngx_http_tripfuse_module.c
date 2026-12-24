@@ -53,6 +53,7 @@ typedef struct {
     ngx_atomic_t     requests[ACTIONS][REASONS];
     ngx_atomic_t     took[RANGES + 1];
     ngx_atomic_t     took_sum;            /* microseconds */
+    ngx_atomic_t     took_wraps;          /* of the sum, where it has 32 bits */
     ngx_atomic_t     errors;
     ngx_atomic_t     other_rules;
     ngx_atomic_t     agents[3];           /* verified, claimed, invalid */
@@ -114,8 +115,7 @@ typedef struct {
     ngx_rbtree_node_t  sentinel;
     ngx_queue_t        lru;
     ngx_uint_t         clients;
-    ngx_uint_t         evicted;
-    ngx_uint_t         evicted_held;
+    ngx_uint_t         evicted[2];         /* others, and clients that were held */
     ngx_uint_t         holds[2];           /* real ones, and in detection mode */
     tf_fetch           fetches[FETCHES];   /* free if `file` is 0 */
 } tracker_sh_t;
@@ -337,7 +337,9 @@ count_request(ngx_http_request_t *r, ctx_t *ctx)
         us = tf_tx_time_spent(ctx->tx) / 1000;
         for (i = 0; i < RANGES && us > ranges[i]; i++) { /* void */ }
         (void) ngx_atomic_fetch_add(&m->took[i], 1);
-        (void) ngx_atomic_fetch_add(&m->took_sum, (ngx_atomic_int_t) us);
+        if ((ngx_atomic_uint_t) ngx_atomic_fetch_add(&m->took_sum, (ngx_atomic_int_t) us) > (ngx_atomic_uint_t) -1 - us) {
+            (void) ngx_atomic_fetch_add(&m->took_wraps, 1);
+        }
     }
 }
 
@@ -464,8 +466,7 @@ client_find(tracker_conf_t *t, u_char *addr, ngx_uint_t create)
         c = ngx_queue_data(q, client_t, queue);
         ngx_queue_remove(q);
         ngx_rbtree_delete(&sh->tree, &c->node);
-        sh->evicted++;
-        sh->evicted_held += (c->held_until > now && !c->addr[8]);
+        sh->evicted[c->held_until > now && !c->addr[8]]++;
     }
     if (c == NULL) {
         return NULL;
@@ -2551,6 +2552,7 @@ metrics_handler(ngx_http_request_t *r)
 {
     u_char           *p, *last;
     size_t            size = 8192;
+    uint64_t          us;
     ngx_int_t         rc;
     metrics_t        *m = metrics(r);
     ngx_uint_t        i, a, sum, used = 0, zones = 0;
@@ -2608,9 +2610,12 @@ metrics_handler(ngx_http_request_t *r)
         p = ngx_slprintf(p, last, "tripfuse_inspection_seconds_bucket{le=\"0.%06ui\"} %ui\n", ranges[i], sum);
     }
     sum += m->took[RANGES];
-    a = m->took_sum;
-    p = ngx_slprintf(p, last, "tripfuse_inspection_seconds_bucket{le=\"+Inf\"} %ui\ntripfuse_inspection_seconds_sum %ui.%06ui\n"
-                     "tripfuse_inspection_seconds_count %ui\n", sum, a / 1000000, a % 1000000, sum);
+    us = m->took_sum;
+#if (NGX_PTR_SIZE == 4)
+    us += (uint64_t) m->took_wraps << 32;
+#endif
+    p = ngx_slprintf(p, last, "tripfuse_inspection_seconds_bucket{le=\"+Inf\"} %ui\ntripfuse_inspection_seconds_sum %uL.%06uL\n"
+                     "tripfuse_inspection_seconds_count %ui\n", sum, us / 1000000, us % 1000000, sum);
 
     p = ngx_slprintf(p, last, "# HELP tripfuse_engine_errors_total Failures of the engine itself.\n# TYPE tripfuse_engine_errors_total counter\n"
                      "tripfuse_engine_errors_total %uA\n", m->errors);
@@ -2649,7 +2654,7 @@ metrics_handler(ngx_http_request_t *r)
                 } else if (a == 1) {
                     p = ngx_slprintf(p, last, "tripfuse_tracker_evicted_total{zone=\"%V\",held=\"no\"} %ui\n"
                                      "tripfuse_tracker_evicted_total{zone=\"%V\",held=\"yes\"} %ui\n",
-                                     &z[i].shm.name, sh->evicted - sh->evicted_held, &z[i].shm.name, sh->evicted_held);
+                                     &z[i].shm.name, sh->evicted[0], &z[i].shm.name, sh->evicted[1]);
                 } else {
                     p = ngx_slprintf(p, last, "tripfuse_tracker_holds_total{zone=\"%V\",mode=\"on\"} %ui\n"
                                      "tripfuse_tracker_holds_total{zone=\"%V\",mode=\"detect\"} %ui\n",
