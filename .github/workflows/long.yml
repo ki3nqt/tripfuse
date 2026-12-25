@@ -1,0 +1,119 @@
+# Fuzzing and the soak test. Short on a pull request; for hours when started by hand
+# or by a push to the branch "long-tests". A job may take 6 hours at most, so the
+# corpus is kept from one run to the next.
+#
+# What is found is not shown here: this log is public, and an input that crashes the
+# module is an attack. It is encrypted for the maintainer (.github/findings.pem):
+#   openssl cms -decrypt -binary -inform DER -inkey findings.key -in found.cms | tar xz
+name: long
+on:
+  workflow_dispatch:
+  push:
+    branches: [long-tests]
+  pull_request:
+    paths: [engine/fuzz/**, bench/soak.py, .github/workflows/long.yml]
+permissions:
+  contents: read
+concurrency:
+  group: long-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CRS: v4.32.0
+  MINUTES: ${{ github.event_name == 'pull_request' && 1 || 315 }}
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [bodies, transforms, rules, request, agents]
+    env:
+      RUSTC_BOOTSTRAP: 1
+      CRS_DIR: /tmp/crs
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: engine/fuzz/corpus
+          key: corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: corpus-${{ matrix.target }}-
+      - name: Prepare
+        run: |
+          git clone -q --depth 1 -b $CRS https://github.com/coreruleset/coreruleset /tmp/crs
+          sudo apt-get install -qq python3-yaml
+          python3 fuzz/seeds.py /tmp/crs
+          cargo install -q --locked cargo-fuzz@0.13.2
+          cargo fuzz build ${{ matrix.target }}
+        working-directory: engine
+      - name: Fuzz for ${{ env.MINUTES }} minutes
+        run: |
+          mkdir /tmp/found
+          if cargo fuzz run ${{ matrix.target }} -- -fork=4 -max_total_time=$((MINUTES * 60)) -timeout=20 -rss_limit_mb=3000 > /tmp/found/log 2>&1; then
+            grep -E '^#[0-9]+: cov' /tmp/found/log | sed -n '1p;$p'
+          else
+            cp -r fuzz/artifacts /tmp/found/ || true
+            echo "::error::Stopped with a finding or an error. Details are in the encrypted artifact."
+            exit 1
+          fi
+        working-directory: engine
+      - name: Encrypt what was found
+        if: failure()
+        run: tar cz -C /tmp found | openssl cms -encrypt -binary -stream -aes256 -outform DER -out found.cms .github/findings.pem
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: failure()
+        with:
+          name: found-${{ matrix.target }}
+          path: found.cms
+      - name: Make the corpus smaller
+        if: github.event_name != 'pull_request'
+        run: timeout 20m cargo fuzz cmin ${{ matrix.target }} > /dev/null 2>&1 || echo "Kept as it is"
+        working-directory: engine
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: github.event_name != 'pull_request'
+        with:
+          path: engine/fuzz/corpus
+          key: corpus-${{ matrix.target }}-${{ github.run_id }}
+
+  soak:
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: reloads, options: --reload 300}
+          - {name: no-reload, options: --reload 0}
+          - {name: sanitizer, options: --reload 300 --rate 100, cc: -fsanitize=address -fno-omit-frame-pointer -O1 -g -DNGX_DEBUG_PALLOC=1, ld: -fsanitize=address}
+    env:
+      ASAN_OPTIONS: detect_odr_violation=0:detect_leaks=0
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: nginx with the module
+        run: |
+          git clone -q --depth 1 -b release-1.30.9 https://github.com/nginx/nginx /tmp/nginx
+          git clone -q --depth 1 -b $CRS https://github.com/coreruleset/coreruleset /tmp/crs
+          sudo apt-get install -qq libpcre2-dev zlib1g-dev libssl-dev
+          (cd engine && cargo build -q --locked --release)
+          cd /tmp/nginx
+          auto/configure --prefix=/tmp/ngx --with-compat --with-http_ssl_module --with-http_v2_module --with-http_realip_module \
+            --with-cc-opt="${{ matrix.cc }}" --with-ld-opt="${{ matrix.ld }}" --add-dynamic-module=$GITHUB_WORKSPACE/nginx > /dev/null
+          make -s -j4 && make -s install
+      - name: Soak for ${{ env.MINUTES }} minutes
+        run: |
+          mkdir -p /tmp/found/soak
+          if python3 bench/soak.py --nginx /tmp/ngx --crs /tmp/crs --dir /tmp/found/soak --hours $(python3 -c "print($MINUTES / 60)") ${{ matrix.options }} > /tmp/found/log 2>&1; then
+            cat /tmp/found/log /tmp/found/soak/samples.csv
+          else
+            echo "::error::Stopped with a finding or an error. Details are in the encrypted artifact."
+            exit 1
+          fi
+      - name: Encrypt what was found
+        if: failure()
+        run: |
+          tar cz --exclude=static --exclude=tmp -C /tmp/found . | openssl cms -encrypt -binary -stream -aes256 -outform DER -out found.cms .github/findings.pem
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: failure()
+        with:
+          name: found-soak-${{ matrix.name }}
+          path: found.cms
